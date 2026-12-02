@@ -1,7 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { db } from './firebase.js';
-import { getActor, can, audit } from './access.js';
+import { getActor, can, audit, auditStrict } from './access.js';
 import { clean, pick, ms } from './format.js';
 
 const D = 86400000;
@@ -20,7 +20,7 @@ const fail = (text) => ({ isError: true, content: [{ type: 'text', text }] });
 const short = (a) => JSON.stringify(a || {}).slice(0, 500);
 
 // Every tool goes through here: role check -> run -> audit log.
-function guard(actorId, perm, name, fn) {
+function guard(actorId, perm, name, fn, opts = {}) {
   return async (args) => {
     const t0 = Date.now();
     let role = '?';
@@ -31,8 +31,13 @@ function guard(actorId, perm, name, fn) {
         await audit({ actor: actorId, role, tool: name, ok: false, error: 'forbidden', needs: perm });
         return fail(`Not allowed: role "${role}" does not have ${perm}.`);
       }
+      // Write tools fail closed: no log entry, no action.
+      if (opts.write) await auditStrict({ actor: actorId, role, tool: name, args: short(args), phase: 'attempt' });
       const out = await fn(args || {});
-      await audit({ actor: actorId, role, tool: name, args: short(args), ok: true, ms: Date.now() - t0 });
+      await audit({
+        actor: actorId, role, tool: name, args: short(args), ok: true, ms: Date.now() - t0,
+        ...(opts.write ? { change: JSON.stringify(out).slice(0, 1500) } : {}),
+      });
       return { content: [{ type: 'text', text: JSON.stringify(out, null, 2) }] };
     } catch (e) {
       await audit({ actor: actorId, role, tool: name, args: short(args), ok: false, error: e.message });
@@ -203,6 +208,42 @@ export function buildServer(actorId) {
         planTargets: ps.map((p) => clean(p)),
       };
     })
+  );
+
+  // ---------------- WRITE TOOLS (role "assistant" or owner) ----------------
+  const ORDER_STATUSES = ['Received', 'Awaiting Payment', 'In Progress', 'Completed'];
+
+  server.tool(
+    'update_order_status',
+    'Change the status of one order (request) by its id from list_orders. Allowed: Received, Awaiting Payment, In Progress, Completed. Only the status field changes.',
+    { id: z.string().min(1), status: z.enum(ORDER_STATUSES) },
+    guard(actorId, 'orders.write', 'update_order_status', async ({ id, status }) => {
+      const ref = db().collection('requests').doc(id);
+      const snap = await ref.get();
+      if (!snap.exists) throw new Error('Order not found');
+      const before = snap.data().status || 'Received';
+      if (before === status) return { id, unchanged: true, status };
+      await ref.update({ status });
+      return { id, ticketId: snap.data().ticketId || '', before, after: status };
+    }, { write: true })
+  );
+
+  server.tool(
+    'set_license_status',
+    'Suspend or re-activate one license by its id from list_licenses. Only licenses that are currently Active or Suspended can be toggled; anything else (for example Pending Payment) is refused.',
+    { id: z.string().min(1), status: z.enum(['Active', 'Suspended']) },
+    guard(actorId, 'licenses.write', 'set_license_status', async ({ id, status }) => {
+      const ref = db().collection('licenses').doc(id);
+      const snap = await ref.get();
+      if (!snap.exists) throw new Error('License not found');
+      const before = String(snap.data().status || '');
+      if (!['active', 'suspended'].includes(before.toLowerCase())) {
+        throw new Error(`License is "${before}". Only Active and Suspended licenses can be toggled.`);
+      }
+      if (before.toLowerCase() === status.toLowerCase()) return { id, unchanged: true, status: before };
+      await ref.update({ status });
+      return { id, product: snap.data().product || '', before, after: status };
+    }, { write: true })
   );
 
   return server;
