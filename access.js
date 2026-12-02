@@ -12,7 +12,7 @@ export const ROLES = {
   assistant: [
     'orders.read', 'licenses.read', 'wallet.read', 'withdrawals.read',
     'plans.read', 'products.read', 'settings.read',
-    'orders.write', 'licenses.write',
+    'orders.write', 'licenses.write', 'settings.write', 'plans.write',
   ],
   support: ['orders.read', 'licenses.read', 'products.read'],
   viewer: ['orders.read', 'products.read'],
