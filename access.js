@@ -9,6 +9,11 @@ export const ROLES = {
     'orders.read', 'licenses.read', 'wallet.read', 'withdrawals.read',
     'plans.read', 'products.read', 'settings.read',
   ],
+  assistant: [
+    'orders.read', 'licenses.read', 'wallet.read', 'withdrawals.read',
+    'plans.read', 'products.read', 'settings.read',
+    'orders.write', 'licenses.write',
+  ],
   support: ['orders.read', 'licenses.read', 'products.read'],
   viewer: ['orders.read', 'products.read'],
 };
@@ -48,4 +53,9 @@ export async function audit(entry) {
   } catch (e) {
     console.error('audit write failed:', e.message);
   }
+}
+
+// Write tools: if the log entry cannot be saved, the action must NOT run.
+export async function auditStrict(entry) {
+  await db().collection('auditLog').add({ ...entry, at: Date.now() });
 }
