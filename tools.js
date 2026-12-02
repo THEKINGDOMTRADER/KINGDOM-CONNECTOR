@@ -1,5 +1,6 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
+import { Timestamp } from 'firebase-admin/firestore';
 import { db } from './firebase.js';
 import { getActor, can, audit, auditStrict } from './access.js';
 import { clean, pick, ms } from './format.js';
@@ -11,6 +12,20 @@ const CAP = 500;
 async function all(name) {
   const s = await db().collection(name).limit(CAP).get();
   return s.docs.map((d) => ({ ...d.data(), id: d.id }));
+}
+// Full read of a collection, 500 at a time (used by the funds check).
+async function allDocs(name) {
+  const out = [];
+  let last = null;
+  for (;;) {
+    let q = db().collection(name).orderBy('__name__').limit(500);
+    if (last) q = q.startAfter(last);
+    const s = await q.get();
+    out.push(...s.docs.map((d) => ({ ...d.data(), id: d.id })));
+    if (s.docs.length < 500 || out.length >= 20000) break;
+    last = s.docs[s.docs.length - 1];
+  }
+  return out;
 }
 const mode = (e) => String(e.mode || 'demo').toLowerCase();
 const isReal = (x) => String(x.mode || (x.fundedBy === 'wallet' ? 'demo' : 'real')).toLowerCase() === 'real';
@@ -244,6 +259,122 @@ export function buildServer(actorId) {
       await ref.update({ status });
       return { id, product: snap.data().product || '', before, after: status };
     }, { write: true })
+  );
+
+  // ------- MONEY-AFFECTING TOOLS: preview first, confirm:true to apply -------
+  // Keep the same kind of timestamp the site already uses on that document.
+  const stamp = (prev) =>
+    prev && typeof prev.toDate === 'function' ? Timestamp.now()
+    : typeof prev === 'number' ? Date.now()
+    : new Date().toISOString();
+
+  server.tool(
+    'set_plan_target',
+    'Change one plan target. plan is w2, m1, m3 or m6; target is a fraction (0.04 = 4%), allowed 0.5% to 100%. Without confirm:true it only PREVIEWS the change and shows how many real members are active in that plan. Only call with confirm:true after the owner has agreed in chat.',
+    { plan: z.enum(['w2', 'm1', 'm3', 'm6']), target: z.number().min(0.005).max(1), confirm: z.boolean().optional() },
+    guard(actorId, 'plans.write', 'set_plan_target', async ({ plan, target, confirm }) => {
+      const ref = db().collection('planSettings').doc(plan);
+      const snap = await ref.get();
+      if (!snap.exists) throw new Error(`Plan setting "${plan}" not found`);
+      const before = snap.data().target;
+      const active = (await all('contributions')).filter((x) => isReal(x) && x.plan === plan && x.status === 'active');
+      const info = {
+        plan, before, after: target,
+        activeRealMembers: active.length,
+        activeRealCapital: money(active.reduce((a, m) => a + (m.amount || 0), 0)),
+      };
+      if (before === target) return { ...info, unchanged: true };
+      if (!confirm) return { ...info, preview: true, note: 'Nothing changed yet. Repeat with confirm:true after the owner agrees.' };
+      await ref.update({ target, updatedAt: stamp(snap.data().updatedAt) });
+      return { ...info, applied: true };
+    }, { write: true })
+  );
+
+  server.tool(
+    'set_exchange_rate',
+    'Change the USD to UGX rate. The new rate must be within 10% of the current one (bigger changes are done in the admin page). Without confirm:true it only PREVIEWS. Only call with confirm:true after the owner has agreed in chat.',
+    { usdToUgx: z.number().min(1000).max(10000), confirm: z.boolean().optional() },
+    guard(actorId, 'settings.write', 'set_exchange_rate', async ({ usdToUgx, confirm }) => {
+      const ref = db().collection('settings').doc('exchangeRate');
+      const snap = await ref.get();
+      if (!snap.exists) throw new Error('Exchange rate setting not found');
+      const before = snap.data().usdToUgx;
+      if (Math.abs(usdToUgx - before) / before > 0.1) {
+        throw new Error(`New rate differs from the current ${before} by more than 10%. Change it in the admin page instead.`);
+      }
+      const info = { before, after: usdToUgx };
+      if (before === usdToUgx) return { ...info, unchanged: true };
+      if (!confirm) return { ...info, preview: true, note: 'Nothing changed yet. Repeat with confirm:true after the owner agrees.' };
+      await ref.update({ usdToUgx, updatedAt: stamp(snap.data().updatedAt) });
+      return { ...info, applied: true };
+    }, { write: true })
+  );
+
+  // ---------------- READ-ONLY CALCULATORS (change nothing) ----------------
+  server.tool(
+    'calc_payouts',
+    'Read-only payout calculator for one plan cohort (cohort id from plan_cohorts). For every active real member: capital, plan-target gain and total owed. Optionally pass availableBalance to see the surplus or shortfall. Nothing is credited or changed.',
+    { cohortId: z.string().min(3), availableBalance: z.number().min(0).optional() },
+    guard(actorId, 'plans.read', 'calc_payouts', async ({ cohortId, availableBalance }) => {
+      const con = (await all('contributions')).filter(isReal);
+      const rows = con.filter(
+        (x) => x.plan && x.winStart && `${x.plan}-${x.winStart}${x.open ? 'o' : ''}` === cohortId && x.status === 'active');
+      if (!rows.length) return { found: false, note: 'No active real members in that cohort.' };
+      const plan = rows[0].plan;
+      const ps = await db().collection('planSettings').doc(plan).get();
+      const target = ps.exists ? Number(ps.data().target) : NaN;
+      if (!Number.isFinite(target)) throw new Error(`No target set for plan ${plan}`);
+      const list = rows.map((m) => {
+        const capital = money(m.amount || 0);
+        const gain = money(capital * target);
+        return { name: m.name || m.email || '', email: m.email || '', invId: m.invId || '', capital, gain, owed: money(capital + gain) };
+      });
+      const sum = (k) => money(list.reduce((a, m) => a + m[k], 0));
+      const out = { found: true, cohortId, plan, target, members: list.length, totalCapital: sum('capital'), totalGain: sum('gain'), totalOwed: sum('owed'), list };
+      if (availableBalance != null) {
+        const diff = money(availableBalance - out.totalOwed);
+        out.availableBalance = availableBalance;
+        out.surplus = diff >= 0 ? diff : 0;
+        out.shortfall = diff < 0 ? -diff : 0;
+        if (diff < 0) out.payRatioIfShort = Math.round((availableBalance / out.totalOwed) * 10000) / 10000;
+      }
+      return out;
+    })
+  );
+
+  server.tool(
+    'funds_check',
+    'ESTIMATE of whether the single gateway account can cover what members are owed. Pass gatewayBalance in USD (entered by the owner). Adds completed real wallet balances, active real plan capital, plan-target gains on that capital and withdrawals waiting, then shows the headroom. Read-only.',
+    { gatewayBalance: z.number().min(0) },
+    guard(actorId, 'wallet.read', 'funds_check', async ({ gatewayBalance }) => {
+      const ledger = (await allDocs('ledger')).filter((e) => e.status === 'completed' && mode(e) === 'real');
+      const byMember = {};
+      for (const e of ledger) {
+        const k = e.email || e.uid || e.id;
+        byMember[k] = (byMember[k] || 0) + (Number(e.amount) || 0);
+      }
+      const walletTotal = money(Object.values(byMember).filter((v) => v > 0).reduce((a, v) => a + v, 0));
+      const active = (await allDocs('contributions')).filter((x) => isReal(x) && x.status === 'active');
+      const targets = Object.fromEntries((await all('planSettings')).map((p) => [p.id, Number(p.target) || 0]));
+      const planCapital = money(active.reduce((a, m) => a + (m.amount || 0), 0));
+      const planGains = money(active.reduce((a, m) => a + (m.amount || 0) * (targets[m.plan] || 0), 0));
+      const waiting = (await all('withdrawals')).filter((w) => w.status === 'requested');
+      const withdrawals = money(waiting.reduce((a, w) => a + (w.amount || 0), 0));
+      const totalOwed = money(walletTotal + planCapital + planGains + withdrawals);
+      return {
+        estimate: true,
+        gatewayBalance,
+        owed: { walletBalances: walletTotal, activePlanCapital: planCapital, planTargetGains: planGains, withdrawalsWaiting: withdrawals },
+        totalOwed,
+        headroom: money(gatewayBalance - totalOwed),
+        covered: gatewayBalance >= totalOwed,
+        assumptions: [
+          'Only real-mode money is counted; demo balances are ignored.',
+          'Withdrawals waiting may already be deducted from wallet balances, so the total can be slightly overstated (the safe side).',
+          'Compare once against your gateway statement before relying on it.',
+        ],
+      };
+    })
   );
 
   return server;
