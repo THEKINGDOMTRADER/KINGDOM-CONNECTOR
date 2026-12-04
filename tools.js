@@ -261,6 +261,30 @@ export function buildServer(actorId) {
     }, { write: true })
   );
 
+  server.tool(
+    'archive_pending_license',
+    'Back up and delete one license that is still Pending Payment (id from list_licenses). The full document is first copied to the "archive_licenses" collection and checked, then removed. Licenses in any other status are refused. Without confirm:true it only PREVIEWS. Only call with confirm:true after the owner has agreed in chat.',
+    { id: z.string().min(1), confirm: z.boolean().optional() },
+    guard(actorId, 'licenses.write', 'archive_pending_license', async ({ id, confirm }) => {
+      const ref = db().collection('licenses').doc(id);
+      const snap = await ref.get();
+      if (!snap.exists) throw new Error('License not found');
+      const data = snap.data();
+      const st = String(data.status || '');
+      if (st.toLowerCase() !== 'pending payment') {
+        throw new Error(`License is "${st}". Only Pending Payment licenses can be archived and deleted.`);
+      }
+      const info = { id, product: data.product || '', status: st };
+      if (!confirm) return { ...info, preview: true, note: 'Nothing changed yet. Repeat with confirm:true after the owner agrees.' };
+      const arch = db().collection('archive_licenses').doc(id);
+      await arch.set({ ...data, _archivedAt: Date.now(), _archivedBy: actorId, _originalId: id });
+      const check = await arch.get();
+      if (!check.exists) throw new Error('Backup could not be verified; nothing was deleted.');
+      await ref.delete();
+      return { ...info, archivedTo: `archive_licenses/${id}`, deleted: true };
+    }, { write: true })
+  );
+
   // ------- MONEY-AFFECTING TOOLS: preview first, confirm:true to apply -------
   // Keep the same kind of timestamp the site already uses on that document.
   const stamp = (prev) =>
