@@ -285,6 +285,102 @@ export function buildServer(actorId) {
     }, { write: true })
   );
 
+  // ---------------- OFFERS (same logic as the admin Offers tab) ----------------
+  const auto14 = (m) => Math.round((m / 30) * 14 * 1.05);
+  const autoYr = (m) => Math.round((m / 30) * 365 * 0.75);
+  const rv = (t) => {
+    const m = +t.rentPrice || 0;
+    return { m, d: +t.rent14 > 0 ? +t.rent14 : auto14(m), y: +t.rentYear > 0 ? +t.rentYear : autoYr(m) };
+  };
+
+  server.tool(
+    'list_offers',
+    'List live offers with the original and discounted prices of each tier.',
+    {},
+    guard(actorId, 'products.read', 'list_offers', async () => {
+      const rows = (await all('offers')).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+      return { count: rows.length, offers: rows };
+    })
+  );
+
+  server.tool(
+    'create_offer',
+    'Put a percentage discount live on the rent prices of one product (same as the admin Offers tab). product = product id from list_products; pct 1-90; tierKeys optional (default all tiers); endsAt optional ISO date-time WITH timezone offset, e.g. 2026-12-11T23:59:00+03:00. Without confirm:true it only PREVIEWS the new prices. Only call with confirm:true after the owner has agreed in chat.',
+    {
+      product: z.string().min(1),
+      pct: z.number().min(1).max(90),
+      title: z.string().max(80).optional(),
+      tierKeys: z.array(z.string()).optional(),
+      endsAt: z.string().optional(),
+      confirm: z.boolean().optional(),
+    },
+    guard(actorId, 'offers.write', 'create_offer', async ({ product, pct, title, tierKeys, endsAt, confirm }) => {
+      const pref = db().collection('products').doc(product);
+      const ps = await pref.get();
+      if (!ps.exists) throw new Error('Product not found');
+      const tiersAll = ps.data().tiers || [];
+      if (!tiersAll.length) throw new Error('This product has no tiers saved.');
+      const live = await db().collection('offers').where('product', '==', product).limit(1).get();
+      if (!live.empty) throw new Error('This product already has a live offer. Remove it first.');
+      const keys = tierKeys && tierKeys.length ? tierKeys : tiersAll.map((t) => t.key);
+      const bad = keys.filter((k) => !tiersAll.some((t) => t.key === k));
+      if (bad.length) throw new Error(`Unknown tier key(s): ${bad.join(', ')}`);
+      let end = null;
+      if (endsAt) {
+        if (!/(Z|[+-]\d{2}:\d{2})$/.test(endsAt)) throw new Error('endsAt needs a timezone offset, e.g. +03:00');
+        end = new Date(endsAt).getTime();
+        if (!Number.isFinite(end) || end <= Date.now()) throw new Error('The end time is missing or already in the past.');
+      }
+      const f = 1 - pct / 100;
+      const tiers = [];
+      const nt = tiersAll.map((t) => {
+        if (!keys.includes(t.key)) return t;
+        const o = rv(t);
+        const n = { m: Math.round(o.m * f * 100) / 100, d: Math.round(o.d * f), y: Math.round(o.y * f) };
+        tiers.push({ key: t.key, name: t.name, orig: o, raw: { rentPrice: t.rentPrice || 0, rent14: t.rent14 || 0, rentYear: t.rentYear || 0 }, now: n });
+        return { ...t, rentPrice: n.m, rent14: n.d, rentYear: n.y };
+      });
+      const info = {
+        product, pct, title: title || 'Special offer', endsAt: end ? new Date(end).toISOString() : null,
+        prices: tiers.map((x) => ({ tier: x.name, month: `${x.orig.m} -> ${x.now.m}`, days14: `${x.orig.d} -> ${x.now.d}`, year: `${x.orig.y} -> ${x.now.y}` })),
+      };
+      if (!confirm) return { ...info, preview: true, note: 'Nothing changed yet. Repeat with confirm:true after the owner agrees.' };
+      const b = db().batch();
+      b.update(pref, { tiers: nt, rentPrice: Math.min(...nt.map((x) => x.rentPrice)) });
+      const oref = db().collection('offers').doc();
+      b.set(oref, { title: info.title, product, pct, tiers, endsAt: end, active: true, createdAt: Date.now() });
+      await b.commit();
+      return { ...info, applied: true, offerId: oref.id };
+    }, { write: true })
+  );
+
+  server.tool(
+    'remove_offer',
+    'Remove a live offer (id from list_offers) and put the original prices back exactly, same as the admin Remove button. Without confirm:true it only PREVIEWS. Only call with confirm:true after the owner has agreed in chat.',
+    { id: z.string().min(1), confirm: z.boolean().optional() },
+    guard(actorId, 'offers.write', 'remove_offer', async ({ id, confirm }) => {
+      const oref = db().collection('offers').doc(id);
+      const os = await oref.get();
+      if (!os.exists) throw new Error('Offer not found');
+      const o = os.data();
+      const pref = db().collection('products').doc(o.product);
+      const ps = await pref.get();
+      const info = { id, product: o.product, title: o.title, pct: o.pct };
+      if (!confirm) return { ...info, preview: true, note: 'Nothing changed yet. Repeat with confirm:true after the owner agrees.' };
+      const b = db().batch();
+      if (ps.exists) {
+        const nt = (ps.data().tiers || []).map((t) => {
+          const m = (o.tiers || []).find((x) => x.key === t.key);
+          return m ? { ...t, rentPrice: m.raw.rentPrice, rent14: m.raw.rent14, rentYear: m.raw.rentYear } : t;
+        });
+        b.update(pref, { tiers: nt, rentPrice: Math.min(...nt.map((x) => x.rentPrice)) });
+      }
+      b.delete(oref);
+      await b.commit();
+      return { ...info, removed: true };
+    }, { write: true })
+  );
+
   // ------- MONEY-AFFECTING TOOLS: preview first, confirm:true to apply -------
   // Keep the same kind of timestamp the site already uses on that document.
   const stamp = (prev) =>
@@ -346,15 +442,18 @@ export function buildServer(actorId) {
       if (!rows.length) return { found: false, note: 'No active real members in that cohort.' };
       const plan = rows[0].plan;
       const ps = await db().collection('planSettings').doc(plan).get();
-      const target = ps.exists ? Number(ps.data().target) : NaN;
-      if (!Number.isFinite(target)) throw new Error(`No target set for plan ${plan}`);
+      const planNow = ps.exists ? Number(ps.data().target) : NaN;
+      // Each investment keeps the target it joined with (field t); the plan setting is only a fallback.
       const list = rows.map((m) => {
+        const target = Number.isFinite(Number(m.t)) && m.t !== null && m.t !== '' ? Number(m.t) : planNow;
+        if (!Number.isFinite(target)) throw new Error(`No target found for ${m.name || m.email || m.id}`);
         const capital = money(m.amount || 0);
         const gain = money(capital * target);
-        return { name: m.name || m.email || '', email: m.email || '', invId: m.invId || '', capital, gain, owed: money(capital + gain) };
+        return { name: m.name || m.email || '', email: m.email || '', invId: m.invId || '', target, capital, gain, owed: money(capital + gain) };
       });
+      const target = planNow;
       const sum = (k) => money(list.reduce((a, m) => a + m[k], 0));
-      const out = { found: true, cohortId, plan, target, members: list.length, totalCapital: sum('capital'), totalGain: sum('gain'), totalOwed: sum('owed'), list };
+      const out = { found: true, cohortId, plan, planTargetNow: target, members: list.length, totalCapital: sum('capital'), totalGain: sum('gain'), totalOwed: sum('owed'), list };
       if (availableBalance != null) {
         const diff = money(availableBalance - out.totalOwed);
         out.availableBalance = availableBalance;
@@ -381,7 +480,8 @@ export function buildServer(actorId) {
       const active = (await allDocs('contributions')).filter((x) => isReal(x) && x.status === 'active');
       const targets = Object.fromEntries((await all('planSettings')).map((p) => [p.id, Number(p.target) || 0]));
       const planCapital = money(active.reduce((a, m) => a + (m.amount || 0), 0));
-      const planGains = money(active.reduce((a, m) => a + (m.amount || 0) * (targets[m.plan] || 0), 0));
+      const tOf = (m) => (m.t !== null && m.t !== '' && Number.isFinite(Number(m.t)) ? Number(m.t) : targets[m.plan] || 0);
+      const planGains = money(active.reduce((a, m) => a + (m.amount || 0) * tOf(m), 0));
       const waiting = (await all('withdrawals')).filter((w) => w.status === 'requested');
       const withdrawals = money(waiting.reduce((a, w) => a + (w.amount || 0), 0));
       const totalOwed = money(walletTotal + planCapital + planGains + withdrawals);
