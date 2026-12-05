@@ -1,0 +1,668 @@
+// adminOps.js
+// Write tools that mirror what each tab of the admin page already does.
+// Rules for every tool here:
+//   * preview first: nothing changes unless confirm:true is passed
+//   * only acts on records in the right state, so a repeated call cannot pay or move twice
+//   * deletions are archived first, in the same atomic batch
+//   * anything that pays out real money needs an explicit statement from the owner
+//     (ownerVerifiedGateway / paidViaGateway / acceptShortfall)
+import { FieldValue } from 'firebase-admin/firestore';
+
+const H = 3600000;
+const D = 86400000;
+const EAT = 3 * H;
+const PLAN_DAYS = { w2: 14, m1: 30, m3: 90, m6: 180 };
+const PLAN_NAMES = { w2: '2-week plan', m1: '1-month plan', m3: '3-month plan', m6: '6-month plan' };
+const PK = Object.keys(PLAN_DAYS);
+const DEF = { w2: 0.04, m1: 0.08, m3: 0.2, m6: 0.4 };
+
+const winFor = (t) => Math.floor((t + EAT) / D) * D - EAT;
+const datesOf = (pk, ws, open) => {
+  const w = open ? D : 3 * D;
+  return { id: pk + '-' + ws + (open ? 'o' : ''), plan: pk, ws, startAt: ws + w, mat: ws + w + PLAN_DAYS[pk] * D };
+};
+const r2 = (n) => Math.round(n * 100) / 100;
+const ms = (t) => (t && typeof t.toMillis === 'function' ? t.toMillis() : typeof t === 'number' ? t : 0);
+const TZ_END = /(Z|[+-]\d{2}:\d{2})$/;
+
+// Same maths as the admin page's payout calculator (calc).
+export function calc(l, fin, basis) {
+  const sum = (a) => a.reduce((s, m) => s + m.amount, 0);
+  if (basis === 'target') {
+    let pd = 0;
+    const rows = l.map((m) => {
+      const pay = Math.round(m.amount * (1 + m.t) * 100) / 100;
+      pd += pay;
+      return { id: m.id, inv: m.invId || '', name: m.name || m.email, amount: m.amount, pay, out: 'ok' };
+    });
+    return { rows, st: sum(l), owed: Math.round(pd * 100) / 100, fee: 0, gap: Math.round((fin - pd) * 100) / 100 };
+  }
+  const st = sum(l);
+  const pr = Math.max(0, fin - st);
+  const tp = l.reduce((a, m) => a + m.amount * m.t, 0);
+  const f = st > 0 ? Math.min(1, fin / st) : 0;
+  const g = tp > 0 ? Math.min(1, pr / tp) : 0;
+  let paid = 0;
+  const rows = l.map((m) => {
+    const pay = Math.round((m.amount * f + m.amount * m.t * g) * 100) / 100;
+    paid += pay;
+    const need = m.amount * (1 + m.t);
+    return { id: m.id, inv: m.invId || '', name: m.name || m.email, amount: m.amount, pay, out: pay >= need - 0.005 ? 'ok' : pay >= m.amount - 0.005 ? 'mid' : 'bad' };
+  });
+  return {
+    rows,
+    st,
+    owed: Math.round(l.reduce((x, m) => x + m.amount * (1 + m.t), 0) * 100) / 100,
+    fee: Math.max(0, Math.round((fin - paid) * 100) / 100),
+    gap: Math.round((fin - paid) * 100) / 100,
+  };
+}
+
+export function registerAdminOps({ server, z, actorId, db, guard, all, allDocs }) {
+  const W = (perm, name, fn) => guard(actorId, perm, name, fn, { write: true });
+  const R = (perm, name, fn) => guard(actorId, perm, name, fn);
+  const preview = (info) => ({ ...info, preview: true, note: 'Nothing changed yet. Repeat with confirm:true after the owner agrees.' });
+  const col = (n) => db().collection(n);
+
+  // ---------- shared helpers (ports of the admin page's own helpers) ----------
+  async function balance(uid, md) {
+    const s = await col('ledger').where('uid', '==', uid).get();
+    return s.docs
+      .map((d) => d.data())
+      .filter((e) => e.status === 'completed' && String(e.mode || 'demo').toLowerCase() === md)
+      .reduce((a, e) => a + (Number(e.amount) || 0), 0);
+  }
+
+  async function takeIds(b, n, kind) {
+    const ref = col('settings').doc('counters');
+    const s = await ref.get();
+    const c = s.exists ? s.data() : {};
+    const pre = (kind === 'inv' ? 'KTI-' : 'TRF-') + new Date().getFullYear() + '-';
+    let i = c[kind] || 0;
+    const ids = [];
+    for (let k = 0; k < n; k++) {
+      i++;
+      ids.push(pre + String(i).padStart(6, '0'));
+    }
+    b.set(ref, { [kind]: i }, { merge: true });
+    return ids;
+  }
+
+  async function modeOf(x) {
+    let m = x.mode;
+    if (!m) {
+      const s = await col('ledger').where('refId', '==', x.id).get();
+      const pj = s.docs.map((d) => d.data()).find((l) => l.type === 'plan_join' && l.mode);
+      m = pj ? pj.mode : x.fundedBy === 'wallet' ? 'demo' : 'real';
+    }
+    return String(m).toLowerCase() === 'real' ? 'real' : 'demo';
+  }
+
+  async function realContribs() {
+    const out = [];
+    for (const x of await allDocs('contributions')) if ((await modeOf(x)) === 'real') out.push(x);
+    return out;
+  }
+
+  const outSet = async () => {
+    const s = await col('transfers').where('status', '==', 'out').get();
+    return new Map(s.docs.map((d) => [d.data().contributionId, { ...d.data(), id: d.id }]));
+  };
+
+  const matOf = (x) => x.maturesAt || datesOf(x.plan, x.winStart, x.open).mat;
+
+  async function loadCohort(cohortId) {
+    const c = (await realContribs()).filter((x) => x.plan && x.winStart && x.plan + '-' + x.winStart + (x.open ? 'o' : '') === cohortId);
+    if (!c.length) throw new Error('Cohort not found. Use an id from plan_cohorts.');
+    const d = datesOf(c[0].plan, c[0].winStart, c[0].open);
+    const act = c.filter((x) => x.status === 'active');
+    const settled = c.some((x) => x.status === 'settled' || x.status === 'closed');
+    const now = Date.now();
+    const status = !act.length && settled ? 'Settled' : now < d.startAt ? 'Starting' : now < d.mat ? 'Running' : 'Matured';
+    return { d, c, act, status };
+  }
+
+  // =====================================================================
+  // ORDERS and LICENSES tabs
+  // =====================================================================
+  server.tool(
+    'update_order',
+    'Save changes to one order (id from list_orders), like the Save button on the Orders tab: status (Received, Awaiting Payment, In Progress, Completed), deliveryLink and note to client. Only the fields you pass are changed.',
+    {
+      id: z.string().min(1),
+      status: z.enum(['Received', 'Awaiting Payment', 'In Progress', 'Completed']).optional(),
+      deliveryLink: z.string().max(1000).optional(),
+      note: z.string().max(2000).optional(),
+    },
+    W('orders.write', 'update_order', async ({ id, status, deliveryLink, note }) => {
+      const ref = col('requests').doc(id);
+      const snap = await ref.get();
+      if (!snap.exists) throw new Error('Order not found');
+      const before = snap.data();
+      const upd = {};
+      if (status !== undefined) upd.status = status;
+      if (deliveryLink !== undefined) upd.deliveryLink = deliveryLink.trim();
+      if (note !== undefined) upd.note = note;
+      if (!Object.keys(upd).length) throw new Error('Nothing to change: pass status, deliveryLink or note.');
+      await ref.update(upd);
+      return { id, ticketId: before.ticketId || '', before: Object.fromEntries(Object.keys(upd).map((k) => [k, before[k] ?? ''])), after: upd };
+    })
+  );
+
+  server.tool(
+    'renew_license',
+    'Renew one license like the Renew button on the Licenses tab: days must be 14, 30 or 365. The new expiry counts from today or the current expiry, whichever is later, the license becomes Active, and any open renewal order for it is marked Completed. Licenses in Pending Payment are refused (payment first). Preview first.',
+    { id: z.string().min(1), days: z.union([z.literal(14), z.literal(30), z.literal(365)]), confirm: z.boolean().optional() },
+    W('licenses.write', 'renew_license', async ({ id, days, confirm }) => {
+      const ref = col('licenses').doc(id);
+      const snap = await ref.get();
+      if (!snap.exists) throw new Error('License not found');
+      const l = snap.data();
+      if (String(l.status || '').toLowerCase() === 'pending payment') throw new Error('License is Pending Payment. It must be paid before it can be renewed.');
+      const base = Math.max(Date.now(), l.expiryDate ? new Date(l.expiryDate + 'T00:00:00Z').getTime() : 0);
+      const exp = new Date(base + days * D).toISOString().slice(0, 10);
+      const reqs = (await col('requests').where('renewalForLicenseId', '==', id).get()).docs.filter((d) => d.data().status !== 'Completed');
+      const info = { id, product: l.product || '', status: l.status, expiryBefore: l.expiryDate || '', expiryAfter: exp, renewalOrdersToComplete: reqs.length };
+      if (!confirm) return preview(info);
+      const b = db().batch();
+      b.update(ref, { expiryDate: exp, status: 'Active' });
+      reqs.forEach((d) => b.update(d.ref, { status: 'Completed', note: 'Renewed until ' + exp }));
+      await b.commit();
+      return { ...info, applied: true };
+    })
+  );
+
+  server.tool(
+    'change_license_tier',
+    'Switch one license to another tier of its product, like Change tier on the Licenses tab. tier = tier key or name (see list_products). Updates the tier name, account slots, instruments and VPS. Preview first.',
+    { id: z.string().min(1), tier: z.string().min(1), confirm: z.boolean().optional() },
+    W('licenses.write', 'change_license_tier', async ({ id, tier, confirm }) => {
+      const ref = col('licenses').doc(id);
+      const snap = await ref.get();
+      if (!snap.exists) throw new Error('License not found');
+      const l = snap.data();
+      const ps = await col('products').doc(l.product || '_').get();
+      const tiers = (ps.exists && ps.data().tiers) || [];
+      if (!tiers.length) throw new Error('This product has no tiers saved.');
+      const t = tiers.find((x) => x.key === tier || x.name === tier);
+      if (!t) throw new Error('Unknown tier. Options: ' + tiers.map((x) => x.key).join(', '));
+      const upd = { tier: t.name, tierKey: t.key, maxSlots: t.mt5Accounts, instruments: t.instruments, vps: !!t.vps };
+      const info = { id, product: l.product || '', from: { tier: l.tier || '', maxSlots: l.maxSlots, instruments: l.instruments, vps: !!l.vps }, to: upd };
+      if (!confirm) return preview(info);
+      await ref.update(upd);
+      return { ...info, applied: true };
+    })
+  );
+
+  // =====================================================================
+  // WALLET tab
+  // =====================================================================
+  server.tool(
+    'wallet_confirm',
+    'Confirm one pending wallet request (id from wallet_pending): deposit, purchase, or "Mark released" for a withdrawal. Marks the entry completed; for a wallet purchase it also completes the order and attaches the delivery link, exactly like the Wallet tab. Withdrawals and purchases need enough completed balance. For a REAL deposit or REAL withdrawal the owner must first check the gateway and say so (ownerVerifiedGateway:true). Preview first.',
+    { id: z.string().min(1), ownerVerifiedGateway: z.boolean().optional(), confirm: z.boolean().optional() },
+    W('wallet.write', 'wallet_confirm', async ({ id, ownerVerifiedGateway, confirm }) => {
+      const ref = col('ledger').doc(id);
+      const snap = await ref.get();
+      if (!snap.exists) throw new Error('Ledger entry not found');
+      const x = { ...snap.data(), id };
+      if (!['pending', 'processing'].includes(x.status) || x.type === 'plan_join') {
+        throw new Error(`Entry is "${x.status}" (${x.type}). Only pending wallet requests can be confirmed here.`);
+      }
+      const md = String(x.mode || 'demo').toLowerCase();
+      const amount = Number(x.amount) || 0;
+      if (amount < 0 && (await balance(x.uid, md)) < -amount - 0.005) throw new Error('This member does not have enough completed balance.');
+      const needsGateway = md === 'real' && (x.type === 'deposit' || x.type === 'withdrawal');
+      const info = { id, member: x.name || x.email || '', type: x.type, mode: md, amount, needsOwnerGatewayCheck: needsGateway };
+      if (!confirm) return preview(info);
+      if (needsGateway && ownerVerifiedGateway !== true) {
+        throw new Error('This is real money. The owner must check the gateway first and confirm with ownerVerifiedGateway:true.');
+      }
+      const b = db().batch();
+      b.update(ref, { status: 'completed', completedAt: Date.now(), confirmedBy: 'claude' });
+      if (x.type === 'purchase' && x.refKind === 'request') {
+        let L = {};
+        const rs = await col('requests').where('ticketId', '==', x.refId).get();
+        for (const d of rs.docs) {
+          const rd = d.data();
+          try {
+            const key = rd.title || rd.service || '';
+            if (key) {
+              const pf = await col('productFiles').doc(key).get();
+              L = (pf.exists && pf.data().downloadLinks) || {};
+            }
+          } catch (e) {
+            /* same as admin: carry on without links */
+          }
+          const pl = rd.platforms && rd.platforms.length ? rd.platforms : [rd.platform];
+          const upd = { status: 'Completed', note: 'Payment received from wallet.' };
+          if (pl.length === 1 && L[pl[0]]) upd.deliveryLink = L[pl[0]];
+          b.update(d.ref, upd);
+        }
+        const ls = await col('licenses').where('ticketId', '==', x.refId).get();
+        ls.forEach((ld) => {
+          const lk = L[ld.data().platform];
+          if (lk) b.update(ld.ref, { deliveryLink: lk });
+        });
+      }
+      await b.commit();
+      return { ...info, applied: true };
+    })
+  );
+
+  server.tool(
+    'wallet_reject',
+    'Reject one pending wallet request (id from wallet_pending), like Reject on the Wallet tab. Preview first.',
+    { id: z.string().min(1), confirm: z.boolean().optional() },
+    W('wallet.write', 'wallet_reject', async ({ id, confirm }) => {
+      const ref = col('ledger').doc(id);
+      const snap = await ref.get();
+      if (!snap.exists) throw new Error('Ledger entry not found');
+      const x = snap.data();
+      if (!['pending', 'processing'].includes(x.status) || x.type === 'plan_join') throw new Error(`Entry is "${x.status}" (${x.type}). Only pending wallet requests can be rejected.`);
+      const info = { id, member: x.name || x.email || '', type: x.type, mode: x.mode || 'demo', amount: x.amount };
+      if (!confirm) return preview(info);
+      await ref.update({ status: 'rejected', completedAt: Date.now() });
+      return { ...info, rejected: true };
+    })
+  );
+
+  // =====================================================================
+  // PLANS tab: pending joins, withdrawals, settlement
+  // =====================================================================
+  server.tool(
+    'confirm_contribution',
+    'Confirm one pending plan contribution (id from plan_cohorts pendingContributions), like Confirm under Plans. If it was paid from the wallet, the wallet entry is completed after a balance check. If it was paid through the gateway (real money), the owner must have checked the gateway and say so (ownerVerifiedGateway:true). Gives the investment an ID. Preview first.',
+    { id: z.string().min(1), ownerVerifiedGateway: z.boolean().optional(), confirm: z.boolean().optional() },
+    W('plans.write', 'confirm_contribution', async ({ id, ownerVerifiedGateway, confirm }) => {
+      const ref = col('contributions').doc(id);
+      const snap = await ref.get();
+      if (!snap.exists) throw new Error('Contribution not found');
+      const x = { ...snap.data(), id };
+      if (x.status !== 'pending') throw new Error(`Contribution is "${x.status}", not pending.`);
+      const viaWallet = x.fundedBy === 'wallet';
+      const md = await modeOf(x);
+      const info = { id, member: x.name || x.email || '', plan: x.plan, amount: x.amount, paidBy: viaWallet ? 'wallet' : x.method || 'gateway', mode: md, needsOwnerGatewayCheck: !viaWallet && md === 'real' };
+      let le = null;
+      if (viaWallet) {
+        const ls = await col('ledger').where('refId', '==', id).get();
+        le = ls.docs.find((d) => d.data().status === 'pending') || null;
+        if (le) {
+          const lm = String(le.data().mode || 'demo').toLowerCase();
+          if ((await balance(x.uid, lm)) < x.amount - 0.005) throw new Error('Not enough completed wallet balance.');
+        }
+      }
+      if (!confirm) return preview(info);
+      if (info.needsOwnerGatewayCheck && ownerVerifiedGateway !== true) {
+        throw new Error('This is real money paid through the gateway. The owner must check it arrived and confirm with ownerVerifiedGateway:true.');
+      }
+      const b = db().batch();
+      if (le) b.update(le.ref, { status: 'completed', completedAt: Date.now(), confirmedBy: 'claude' });
+      const upd = { status: 'active', confirmedAt: Date.now() };
+      if (!x.invId) upd.invId = (await takeIds(b, 1, 'inv'))[0];
+      b.update(ref, upd);
+      await b.commit();
+      return { ...info, applied: true, invId: upd.invId || x.invId };
+    })
+  );
+
+  server.tool(
+    'reject_contribution',
+    'Reject one pending plan contribution like Reject under Plans: the record is copied to archive_contributions, then removed, and its pending wallet entry is marked rejected. Only pending contributions. Preview first.',
+    { id: z.string().min(1), confirm: z.boolean().optional() },
+    W('plans.write', 'reject_contribution', async ({ id, confirm }) => {
+      const ref = col('contributions').doc(id);
+      const snap = await ref.get();
+      if (!snap.exists) throw new Error('Contribution not found');
+      const x = snap.data();
+      if (x.status !== 'pending') throw new Error(`Contribution is "${x.status}". Only pending ones can be rejected.`);
+      const ls = (await col('ledger').where('refId', '==', id).get()).docs.filter((d) => d.data().status === 'pending');
+      const info = { id, member: x.name || x.email || '', plan: x.plan, amount: x.amount, pendingWalletEntries: ls.length };
+      if (!confirm) return preview(info);
+      const b = db().batch();
+      b.set(col('archive_contributions').doc(id), { ...x, _archivedAt: Date.now(), _archivedBy: actorId, _originalId: id });
+      b.delete(ref);
+      ls.forEach((d) => b.update(d.ref, { status: 'rejected', completedAt: Date.now() }));
+      await b.commit();
+      return { ...info, archivedTo: `archive_contributions/${id}`, removed: true };
+    })
+  );
+
+  server.tool(
+    'release_withdrawal',
+    'Mark one plan withdrawal as released (id from withdrawals_waiting), like "Mark as released" under Plans. This does NOT send money: the owner must already have paid the member from the gateway and say so (paidViaGateway:true). Preview first.',
+    { id: z.string().min(1), paidViaGateway: z.boolean().optional(), confirm: z.boolean().optional() },
+    W('withdrawals.write', 'release_withdrawal', async ({ id, paidViaGateway, confirm }) => {
+      const ref = col('withdrawals').doc(id);
+      const snap = await ref.get();
+      if (!snap.exists) throw new Error('Withdrawal not found');
+      const w = snap.data();
+      if (w.status !== 'requested') throw new Error(`Withdrawal is "${w.status}", not requested.`);
+      const info = { id, member: w.name || w.email || '', amount: w.amount };
+      if (!confirm) return preview(info);
+      if (paidViaGateway !== true) throw new Error('The owner must first pay this member from the gateway and confirm with paidViaGateway:true.');
+      await ref.update({ status: 'released', releasedAt: Date.now() });
+      return { ...info, released: true };
+    })
+  );
+
+  server.tool(
+    'settle_cohort',
+    'The Plans-tab settlement calculator and payout. cohortId from plan_cohorts; finalAmount = total (USD) the owner holds after trading; basis "target" (each member gets capital plus their own plan target) or "pool" (share what the group actually holds). Without confirm:true it is only the CALCULATOR: it lists each payout, the total owed and any surplus or shortfall. With confirm:true it closes each investment, records the payout and pays each member\'s wallet, exactly like the admin button. It refuses unless the cohort has matured and no money is out on transfer, and a shortfall needs acceptShortfall:true. It can only run once per cohort.',
+    {
+      cohortId: z.string().min(3),
+      finalAmount: z.number().min(0),
+      basis: z.enum(['target', 'pool']).optional(),
+      acceptShortfall: z.boolean().optional(),
+      confirm: z.boolean().optional(),
+    },
+    W('plans.write', 'settle_cohort', async ({ cohortId, finalAmount, basis = 'target', acceptShortfall, confirm }) => {
+      const { act, status } = await loadCohort(cohortId);
+      if (!act.length) throw new Error('No active members left in this cohort (already settled?).');
+      const l = act.map((m) => ({ ...m, amount: Number(m.amount), t: Number(m.t) }));
+      for (const m of l) {
+        if (!Number.isFinite(m.amount) || !Number.isFinite(m.t)) throw new Error(`Investment ${m.invId || m.id} has no amount or target saved; settle it in the admin.`);
+      }
+      const out = await outSet();
+      const held = l.filter((m) => out.has(m.id)).length;
+      const r = calc(l, finalAmount, basis);
+      const plan = l[0].plan;
+      const blockers = [];
+      if (status !== 'Matured') blockers.push(`Cohort is ${status}, not Matured.`);
+      if (held) blockers.push(`${held} investment(s) still have money out on transfer. Return it first.`);
+      if (basis === 'target' && r.gap < 0 && acceptShortfall !== true) blockers.push(`Shortfall of ${-r.gap}: finalAmount is less than the total owed. Needs acceptShortfall:true.`);
+      const info = {
+        cohortId, plan: PLAN_NAMES[plan], status, basis, finalAmount,
+        members: l.length, totalPutIn: r2(r.st), totalOwed: r.owed,
+        surplusOrShortfall: r.gap, feeAboveTargets: r.fee,
+        payouts: r.rows.map((x) => ({ investment: x.inv, member: x.name, putIn: x.amount, payout: x.pay })),
+        canSettleNow: blockers.length === 0, blockers,
+      };
+      if (!confirm) return preview(info);
+      if (blockers.length) throw new Error(blockers.join(' '));
+      if (r.rows.length * 2 > 480) throw new Error('Cohort too large for one safe batch; settle it in the admin.');
+      const by = Object.fromEntries(l.map((m) => [m.id, m]));
+      const now = Date.now();
+      const b = db().batch();
+      r.rows.forEach((x) => {
+        const m = by[x.id];
+        b.update(col('contributions').doc(x.id), { status: 'closed', payout: x.pay, out: x.out, settlement: { final: finalAmount, fee: r.fee, gap: r.gap, owed: r.owed, basis, at: now } });
+        if (m.uid && String(m.uid).indexOf('manual:') !== 0 && x.pay > 0) {
+          b.set(col('ledger').doc(), {
+            uid: m.uid, name: m.name || '', email: m.email || '', type: 'plan_payout', mode: 'real', amount: x.pay,
+            status: 'completed', refKind: 'contribution', refId: x.id, service: 'Investments', method: 'Plan payout',
+            note: PLAN_NAMES[plan], createdBy: 'claude', createdAt: now, completedAt: now,
+          });
+        }
+      });
+      await b.commit();
+      return { ...info, settled: true };
+    })
+  );
+
+  // =====================================================================
+  // INVESTMENTS and TRANSFERS tabs
+  // =====================================================================
+  server.tool(
+    'list_investments',
+    'Investments tab: real investments with ID, member, plan, amount, join and maturity dates, status and whether the money is at home or out on transfer. Filters: plan (w2, m1, m3, m6), status, free-text search over ID, name, email, ticket.',
+    { plan: z.enum(['w2', 'm1', 'm3', 'm6']).optional(), status: z.string().optional(), search: z.string().optional(), limit: z.number().int().min(1).max(100).optional() },
+    R('plans.read', 'list_investments', async ({ plan, status, search, limit = 50 }) => {
+      const q = (search || '').trim().toLowerCase();
+      const out = await outSet();
+      const rows = (await realContribs())
+        .filter((x) => x.plan && x.status !== 'pending' && x.status !== 'rejected')
+        .filter((x) => (!plan || x.plan === plan) && (!status || x.status === status))
+        .filter((x) => !q || [x.invId, x.name, x.email, x.ticketId, x.id].join(' ').toLowerCase().includes(q))
+        .sort((a, b) => (ms(b.createdAt) || b.winStart || 0) - (ms(a.createdAt) || a.winStart || 0))
+        .slice(0, limit);
+      return {
+        count: rows.length,
+        investments: rows.map((x) => ({
+          id: x.id, invId: x.invId || '', member: x.name || x.email || '', plan: x.plan, amount: x.amount, target: x.t,
+          joined: new Date(ms(x.createdAt) || x.winStart || 0).toISOString(), matures: new Date(matOf(x)).toISOString(),
+          status: x.status, money: out.has(x.id) ? `out -> ${out.get(x.id).toPlan}` : 'at home',
+        })),
+      };
+    })
+  );
+
+  server.tool(
+    'list_transfers',
+    'Transfers tab: every capital move between plan wallets (newest first) plus the plan wallet table (home capital, sent out, received, held now). Optional status (out or returned) and plan filter.',
+    { status: z.enum(['out', 'returned']).optional(), plan: z.enum(['w2', 'm1', 'm3', 'm6']).optional(), limit: z.number().int().min(1).max(100).optional() },
+    R('plans.read', 'list_transfers', async ({ status, plan, limit = 50 }) => {
+      const all_ = await allDocs('transfers');
+      const rows = all_
+        .filter((t) => (!status || t.status === status) && (!plan || t.fromPlan === plan || t.toPlan === plan))
+        .sort((a, b) => (b.outAt || 0) - (a.outAt || 0))
+        .slice(0, limit);
+      const con = (await realContribs()).filter((x) => x.status === 'active');
+      const O = all_.filter((t) => t.status === 'out');
+      const wallets = PK.map((k) => {
+        const home = con.filter((x) => x.plan === k).reduce((a, x) => a + (Number(x.amount) || 0), 0);
+        const o = O.filter((t) => t.fromPlan === k).reduce((a, t) => a + t.amount, 0);
+        const i = O.filter((t) => t.toPlan === k).reduce((a, t) => a + t.amount, 0);
+        return { plan: PLAN_NAMES[k], homeCapital: r2(home), sentOut: r2(o), received: r2(i), heldNow: r2(home - o + i) };
+      });
+      return {
+        count: rows.length,
+        transfers: rows.map((t) => ({
+          id: t.id, trfId: t.trfId, invId: t.invId, member: t.name, from: t.fromPlan, to: t.toPlan, amount: t.amount,
+          reason: t.reason || '', status: t.status, out: new Date(t.outAt || 0).toISOString(), dueBack: new Date(t.dueBack || 0).toISOString(),
+          returned: t.returnedAt ? new Date(t.returnedAt).toISOString() : '',
+        })),
+        planWallets: wallets,
+      };
+    })
+  );
+
+  server.tool(
+    'move_investments',
+    'Move capital from one plan wallet to another, like Move money on the Transfers tab. contributionIds = ids of active real investments sitting at home in fromPlan (from list_investments). Each move is tracked as Out with a transfer ID and a due-back date (that investment\'s maturity). The investments stay in their own plan and are not withdrawable. Preview first.',
+    {
+      fromPlan: z.enum(['w2', 'm1', 'm3', 'm6']),
+      toPlan: z.enum(['w2', 'm1', 'm3', 'm6']),
+      contributionIds: z.array(z.string().min(1)).min(1).max(100),
+      reason: z.string().max(300).optional(),
+      confirm: z.boolean().optional(),
+    },
+    W('plans.write', 'move_investments', async ({ fromPlan, toPlan, contributionIds, reason = '', confirm }) => {
+      if (fromPlan === toPlan) throw new Error('Pick two different plans.');
+      const out = await outSet();
+      const items = [];
+      const bad = [];
+      for (const id of [...new Set(contributionIds)]) {
+        const s = await col('contributions').doc(id).get();
+        if (!s.exists) { bad.push(`${id}: not found`); continue; }
+        const x = { ...s.data(), id };
+        if ((await modeOf(x)) !== 'real') bad.push(`${id}: not a real investment`);
+        else if (x.plan !== fromPlan) bad.push(`${id}: belongs to ${x.plan}, not ${fromPlan}`);
+        else if (x.status !== 'active') bad.push(`${id}: status is ${x.status}`);
+        else if (out.has(id)) bad.push(`${id}: already out on transfer`);
+        else items.push(x);
+      }
+      if (bad.length) throw new Error('Cannot move: ' + bad.join('; '));
+      const total = r2(items.reduce((a, x) => a + (Number(x.amount) || 0), 0));
+      const info = { fromPlan, toPlan, count: items.length, total, reason, investments: items.map((x) => ({ id: x.id, invId: x.invId || '(given on move)', member: x.name || x.email || '', amount: x.amount, dueBack: new Date(matOf(x)).toISOString() })) };
+      if (!confirm) return preview(info);
+      const b = db().batch();
+      const need = items.filter((x) => !x.invId);
+      const iv = {};
+      if (need.length) {
+        const ids = await takeIds(b, need.length, 'inv');
+        need.forEach((x, i) => { iv[x.id] = ids[i]; b.update(col('contributions').doc(x.id), { invId: ids[i] }); });
+      }
+      const tid = await takeIds(b, items.length, 'trf');
+      const now = Date.now();
+      items.forEach((x, i) =>
+        b.set(col('transfers').doc(), {
+          trfId: tid[i], invId: x.invId || iv[x.id], contributionId: x.id, ticketId: x.ticketId || '', uid: x.uid || '',
+          name: x.name || x.email || '', fromPlan, toPlan, amount: x.amount, reason, status: 'out', outAt: now,
+          dueBack: matOf(x), returnedAt: null, createdBy: 'claude',
+        }));
+      await b.commit();
+      return { ...info, moved: true, transferIds: tid };
+    })
+  );
+
+  server.tool(
+    'return_transfer',
+    'Return one transfer to its home plan wallet (id from list_transfers), like Return on the Transfers tab. Only transfers that are still out. Preview first.',
+    { id: z.string().min(1), confirm: z.boolean().optional() },
+    W('plans.write', 'return_transfer', async ({ id, confirm }) => {
+      const ref = col('transfers').doc(id);
+      const snap = await ref.get();
+      if (!snap.exists) throw new Error('Transfer not found');
+      const t = snap.data();
+      if (t.status !== 'out') throw new Error(`Transfer is "${t.status}", not out.`);
+      const info = { id, trfId: t.trfId, invId: t.invId, member: t.name, amount: t.amount, returnTo: t.fromPlan };
+      if (!confirm) return preview(info);
+      await ref.update({ status: 'returned', returnedAt: Date.now() });
+      return { ...info, returned: true };
+    })
+  );
+
+  server.tool(
+    'add_manual_member',
+    'Add a member to a plan by hand, like "Add member" in the admin: a real, active investment in today\'s open group with an investment ID and the plan\'s current target. name, plan, amount (at least 10 USD). It is not backed by a wallet payment, so the owner must be sure the money is held. Preview first.',
+    { name: z.string().min(1).max(100), plan: z.enum(['w2', 'm1', 'm3', 'm6']), amount: z.number().min(10), confirm: z.boolean().optional() },
+    W('plans.write', 'add_manual_member', async ({ name, plan, amount, confirm }) => {
+      const ps = await col('planSettings').doc(plan).get();
+      const t = ps.exists && typeof ps.data().target === 'number' ? ps.data().target : DEF[plan];
+      const c = datesOf(plan, winFor(Date.now()), true);
+      const info = { name, plan: PLAN_NAMES[plan], amount, target: t, group: new Date(c.ws).toISOString(), starts: new Date(c.startAt).toISOString(), matures: new Date(c.mat).toISOString() };
+      if (!confirm) return preview(info);
+      const b = db().batch();
+      const id = (await takeIds(b, 1, 'inv'))[0];
+      b.set(col('contributions').doc(), {
+        uid: 'manual:' + Date.now(), name, email: '', plan, amount, status: 'active', cohortId: c.id, winStart: c.ws, open: true,
+        startAt: c.startAt, maturesAt: c.mat, t, method: 'Added by admin', source: 'manual', mode: 'real', invId: id,
+        createdAt: Date.now(), confirmedAt: Date.now(),
+      });
+      await b.commit();
+      return { ...info, added: true, invId: id };
+    })
+  );
+
+  server.tool(
+    'assign_investment_ids',
+    'Give an investment ID to every older real investment that has none (up to 400 per call), like "Give them IDs" on the Investments tab. Preview shows how many.',
+    { confirm: z.boolean().optional() },
+    W('plans.write', 'assign_investment_ids', async ({ confirm }) => {
+      const joined = (x) => ms(x.createdAt) || x.winStart || 0;
+      const A = (await realContribs()).filter((x) => x.plan && x.status !== 'pending' && x.status !== 'rejected' && !x.invId).sort((a, b) => joined(a) - joined(b)).slice(0, 400);
+      const info = { investmentsWithoutId: A.length };
+      if (!A.length) return { ...info, nothingToDo: true };
+      if (!confirm) return preview(info);
+      const b = db().batch();
+      const ids = await takeIds(b, A.length, 'inv');
+      A.forEach((x, i) => b.update(col('contributions').doc(x.id), { invId: ids[i] }));
+      await b.commit();
+      return { ...info, assigned: true, firstId: ids[0], lastId: ids[ids.length - 1] };
+    })
+  );
+
+  // =====================================================================
+  // PRODUCTS tab, OFFER POPUP, ORDERS BACKUP AND CLEAR
+  // =====================================================================
+  server.tool(
+    'update_product_prices',
+    'Change prices or limits of ONE tier of a product (product id and tierKey from list_products), like editing a tier on the Products tab. Pass any of rentPrice (month), rent14, rentYear (0 = automatic), mt5Accounts, instruments, vps. Refused while the product has a live offer (remove the offer first). Preview first.',
+    {
+      product: z.string().min(1), tierKey: z.string().min(1),
+      rentPrice: z.number().positive().optional(), rent14: z.number().min(0).optional(), rentYear: z.number().min(0).optional(),
+      mt5Accounts: z.number().int().positive().optional(), instruments: z.number().int().min(0).optional(), vps: z.boolean().optional(),
+      confirm: z.boolean().optional(),
+    },
+    W('products.write', 'update_product_prices', async ({ product, tierKey, confirm, ...chg }) => {
+      const ref = col('products').doc(product);
+      const snap = await ref.get();
+      if (!snap.exists) throw new Error('Product not found');
+      const live = await col('offers').where('product', '==', product).limit(1).get();
+      if (!live.empty) throw new Error('This product has a live offer. Remove the offer first, then change prices.');
+      const tiers = snap.data().tiers || [];
+      const t = tiers.find((x) => x.key === tierKey);
+      if (!t) throw new Error('Unknown tier. Options: ' + tiers.map((x) => x.key).join(', '));
+      const upd = Object.fromEntries(Object.entries(chg).filter(([, v]) => v !== undefined));
+      if (!Object.keys(upd).length) throw new Error('Nothing to change.');
+      const nt = tiers.map((x) => (x.key === tierKey ? { ...x, ...upd } : x));
+      const info = { product, tier: tierKey, before: Object.fromEntries(Object.keys(upd).map((k) => [k, t[k] ?? null])), after: upd };
+      if (!confirm) return preview(info);
+      await ref.update({ tiers: nt, rentPrice: Math.min(...nt.map((x) => x.rentPrice)), updatedAt: FieldValue.serverTimestamp() });
+      return { ...info, applied: true };
+    })
+  );
+
+  server.tool(
+    'set_product_active',
+    'Show or hide a product on the site (Hide / Show on the Products tab). Preview first.',
+    { product: z.string().min(1), active: z.boolean(), confirm: z.boolean().optional() },
+    W('products.write', 'set_product_active', async ({ product, active, confirm }) => {
+      const ref = col('products').doc(product);
+      const snap = await ref.get();
+      if (!snap.exists) throw new Error('Product not found');
+      const info = { product, before: snap.data().active !== false ? 'visible' : 'hidden', after: active ? 'visible' : 'hidden' };
+      if (!confirm) return preview(info);
+      await ref.update({ active });
+      return { ...info, applied: true };
+    })
+  );
+
+  server.tool(
+    'set_offer_popup',
+    'Set the announcement popup shown on the main site (siteContent/offerPopup), like the Announcement popup section of the admin. enabled on/off, title, headline, extra text, button text, optional endsAt (ISO date-time WITH timezone offset, e.g. 2026-12-12T23:59:00+03:00). If enabled, a title or headline is required. Preview first.',
+    {
+      enabled: z.boolean(), title: z.string().max(120).optional(), headline: z.string().max(200).optional(),
+      extra: z.string().max(400).optional(), button: z.string().max(40).optional(), endsAt: z.string().optional(), confirm: z.boolean().optional(),
+    },
+    W('content.write', 'set_offer_popup', async ({ enabled, title = '', headline = '', extra = '', button = '', endsAt, confirm }) => {
+      let end = null;
+      if (endsAt) {
+        if (!TZ_END.test(endsAt)) throw new Error('endsAt needs a timezone offset, e.g. +03:00');
+        end = new Date(endsAt).getTime();
+        if (!Number.isFinite(end) || end <= Date.now()) throw new Error('The end time is missing or already in the past.');
+      }
+      const t = title.trim();
+      const h = headline.trim();
+      if (enabled && !t && !h) throw new Error('Add a title or a headline first.');
+      const doc = { enabled, title: t, headline: h, extra: extra.trim(), button: button.trim() || 'Explore offers', endsAt: end, updatedAt: Date.now() };
+      const info = { ...doc, endsAtIso: end ? new Date(end).toISOString() : null };
+      if (!confirm) return preview(info);
+      await col('siteContent').doc('offerPopup').set(doc);
+      return { ...info, saved: true };
+    })
+  );
+
+  server.tool(
+    'archive_orders',
+    'Orders backup and clear, like the admin tool but the backup stays in Firestore: orders older than olderThanDays (and only Completed ones unless onlyCompleted:false) plus the licenses that share their ticket are copied to archive_requests and archive_licenses, then removed, in one atomic step per chunk. At most 200 orders per call. Preview first.',
+    { olderThanDays: z.number().int().min(0).max(3650), onlyCompleted: z.boolean().optional(), confirm: z.boolean().optional() },
+    W('orders.write', 'archive_orders', async ({ olderThanDays, onlyCompleted = true, confirm }) => {
+      const cut = Date.now() - olderThanDays * D;
+      const reqs = (await allDocs('requests'))
+        .filter((r) => (ms(r.createdAt) || 0) <= cut && (!onlyCompleted || r.status === 'Completed'))
+        .slice(0, 200);
+      const tickets = new Set(reqs.map((r) => r.ticketId).filter(Boolean));
+      const lics = (await allDocs('licenses')).filter((l) => l.ticketId && tickets.has(l.ticketId));
+      const info = { orders: reqs.length, licenses: lics.length, olderThanDays, onlyCompleted };
+      if (!reqs.length) return { ...info, nothingToDo: true };
+      if (!confirm) return preview(info);
+      const jobs = [
+        ...reqs.map((r) => ({ from: col('requests').doc(r.id), to: col('archive_requests').doc(r.id), data: r })),
+        ...lics.map((l) => ({ from: col('licenses').doc(l.id), to: col('archive_licenses').doc(l.id), data: l })),
+      ];
+      const now = Date.now();
+      for (let i = 0; i < jobs.length; i += 200) {
+        const b = db().batch();
+        jobs.slice(i, i + 200).forEach((j) => {
+          const { id, ...rest } = j.data;
+          b.set(j.to, { ...rest, _archivedAt: now, _archivedBy: actorId, _originalId: id });
+          b.delete(j.from);
+        });
+        await b.commit();
+      }
+      return { ...info, archived: true };
+    })
+  );
+}

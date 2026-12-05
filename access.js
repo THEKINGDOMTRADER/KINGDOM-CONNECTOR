@@ -13,6 +13,7 @@ export const ROLES = {
     'orders.read', 'licenses.read', 'wallet.read', 'withdrawals.read',
     'plans.read', 'products.read', 'settings.read',
     'orders.write', 'licenses.write', 'settings.write', 'plans.write', 'offers.write',
+    'wallet.write', 'withdrawals.write', 'products.write', 'content.write',
   ],
   support: ['orders.read', 'licenses.read', 'products.read'],
   viewer: ['orders.read', 'products.read'],

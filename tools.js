@@ -1,6 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { Timestamp } from 'firebase-admin/firestore';
+import { registerAdminOps } from './adminOps.js';
 import { db } from './firebase.js';
 import { getActor, can, audit, auditStrict } from './access.js';
 import { clean, pick, ms } from './format.js';
@@ -500,6 +501,9 @@ export function buildServer(actorId) {
       };
     })
   );
+
+  // Write tools that mirror each tab of the admin page (see adminOps.js)
+  registerAdminOps({ server, z, actorId, db, guard, all, allDocs });
 
   return server;
 }
