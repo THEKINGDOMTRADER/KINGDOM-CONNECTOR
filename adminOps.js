@@ -609,6 +609,57 @@ export function registerAdminOps({ server, z, actorId, db, guard, all, allDocs }
     })
   );
 
+  // =====================================================================
+  // PRODUCT DOWNLOAD LINK: the private table productFiles (admin-only). The Worker reads it at checkout and
+  // copies the link into the customer's licence, so a customer sees it only after paying.
+  // =====================================================================
+  const DRIVE_FILE = /^https:\/\/drive\.google\.com\/(?:file\/d\/|open\?id=|uc\?(?:[^#]*&)?id=)([A-Za-z0-9_-]{20,})/;
+  const DRIVE_FOLDER = /^https:\/\/drive\.google\.com\/drive\/(?:u\/\d+\/)?folders\/([A-Za-z0-9_-]{20,})/;
+  const cleanDriveLink = (raw) => {
+    const s = String(raw || '').trim();
+    const f = s.match(DRIVE_FILE);
+    if (f) return 'https://drive.google.com/uc?export=download&id=' + f[1];   // downloads straight away
+    const d = s.match(DRIVE_FOLDER);
+    if (d) return 'https://drive.google.com/drive/folders/' + d[1];
+    throw new Error('Only a Google Drive file or folder link is accepted (https://drive.google.com/...).');
+  };
+
+  server.tool(
+    'set_product_link',
+    'Set the private download link of a product tier (the productFiles table the Worker reads when a customer pays). product = product id; tierKey = one tier key from list_products, or "all" for every tier (the Kingdom Knight .ex5 is the same file for all tiers); link = a Google Drive file link (saved as a direct-download link) or folder link. The Drive file itself must be shared as "anyone with the link" or customers cannot open it. updateExistingLicences:true also replaces the link on ACTIVE licences and the orders of that product and tier, so current customers get the new file (older licences without a tierKey are not touched). Preview first.',
+    { product: z.string().min(1), tierKey: z.string().min(1), link: z.string().min(10), updateExistingLicences: z.boolean().optional(), confirm: z.boolean().optional() },
+    W('products.write', 'set_product_link', async ({ product, tierKey, link, updateExistingLicences, confirm }) => {
+      const psnap = await col('products').doc(product).get();
+      if (!psnap.exists) throw new Error('Product not found');
+      const tiers = psnap.data().tiers || [];
+      if (!tiers.length) throw new Error('This product has no tiers.');
+      const keys = tierKey === 'all' ? tiers.map((t) => t.key) : [tierKey];
+      if (keys.some((k) => !tiers.some((t) => t.key === k))) throw new Error('Unknown tier. Options: ' + tiers.map((t) => t.key).join(', ') + ', all');
+      const url = cleanDriveLink(link);
+      const fref = col('productFiles').doc(product);
+      const fsnap = await fref.get();
+      const old = (fsnap.exists && fsnap.data().tierLinks) || {};
+      const before = Object.fromEntries(keys.map((k) => [k, old[k] || null]));
+      let docs = [];
+      if (updateExistingLicences) {
+        const ls = await col('licenses').where('product', '==', product).get();
+        const lic = ls.docs.filter((d) => d.data().status === 'Active' && keys.includes(d.data().tierKey));
+        const rs = await col('requests').where('title', '>=', product + ' \u2014 ').where('title', '<', product + ' \u2014 \uffff').get();
+        const ord = rs.docs.filter((d) => keys.includes(d.data().tierKey));
+        docs = [...lic, ...ord];
+      }
+      const info = { product, tiers: keys, before, after: url, existingRecordsToUpdate: docs.length };
+      if (!confirm) return preview(info);
+      await fref.set({ tierLinks: Object.fromEntries(keys.map((k) => [k, url])), updatedAt: Date.now() }, { merge: true });
+      for (let i = 0; i < docs.length; i += 400) {
+        const b = db().batch();
+        docs.slice(i, i + 400).forEach((d) => b.update(d.ref, { deliveryLink: url }));
+        await b.commit();
+      }
+      return { ...info, applied: true, updated: docs.length };
+    })
+  );
+
   server.tool(
     'set_offer_popup',
     'Set the announcement popup shown on the main site (siteContent/offerPopup), like the Announcement popup section of the admin. enabled on/off, title, headline, extra text, button text, optional endsAt (ISO date-time WITH timezone offset, e.g. 2026-12-12T23:59:00+03:00). If enabled, a title or headline is required. Preview first.',
