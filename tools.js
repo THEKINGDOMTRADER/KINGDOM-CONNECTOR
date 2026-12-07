@@ -97,7 +97,7 @@ export function buildServer(actorId) {
       return {
         count: rows.length,
         licenses: rows.map((l) =>
-          pick(l, ['id', 'product', 'tier', 'status', 'licenseKey', 'ticketId', 'platform', 'accounts', 'mt5AccountNumber', 'tradingViewUsername', 'maxSlots', 'instruments', 'vps', 'expiryDate', 'createdAt'])),
+          pick(l, ['id', 'product', 'tier', 'status', 'licenseKey', 'ticketId', 'platform', 'accounts', 'accountInstruments', 'mt5AccountNumber', 'tradingViewUsername', 'maxSlots', 'instruments', 'vps', 'expiryDate', 'lastChangeAt', 'createdAt'])),
       };
     })
   );
