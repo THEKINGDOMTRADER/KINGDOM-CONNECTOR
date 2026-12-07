@@ -716,4 +716,163 @@ export function registerAdminOps({ server, z, actorId, db, guard, all, allDocs }
       return { ...info, archived: true };
     })
   );
+
+  // =====================================================================
+  // INSTRUMENT CATALOG, and swaps on a licence's accounts / instruments
+  // The catalog (siteContent/instrumentCatalog) is what members pick from on the site and what the Worker checks.
+  // Members can only ADD accounts and instruments themselves. A swap (changing something already saved) is done here,
+  // at most once every 30 days per licence unless the owner agrees to an exception (override:true).
+  // =====================================================================
+  const CATS = ['Forex', 'Metals', 'Synthetics'];
+  const STARTER_INSTRUMENTS = [
+    { id: 'EURUSD', name: 'Euro / US Dollar', category: 'Forex', broker: '', aliases: [], active: true },
+    { id: 'GBPUSD', name: 'British Pound / US Dollar', category: 'Forex', broker: '', aliases: [], active: true },
+    { id: 'AUDUSD', name: 'Australian Dollar / US Dollar', category: 'Forex', broker: '', aliases: [], active: true },
+    { id: 'XAUUSD', name: 'Gold / US Dollar', category: 'Metals', broker: '', aliases: ['GOLD'], active: true },
+  ];
+  const ikey = (x) => String(x == null ? '' : x).toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const iso = (t) => new Date(t).toISOString().slice(0, 10);
+  const MONTH = 30 * D;
+  const catRef = () => col('siteContent').doc('instrumentCatalog');
+  async function readCatalog() {
+    const s = await catRef().get();
+    const saved = s.exists && Array.isArray(s.data().items);
+    return { saved, items: saved ? s.data().items.map((x) => ({ ...x, aliases: Array.isArray(x.aliases) ? x.aliases : [] })) : STARTER_INSTRUMENTS.map((x) => ({ ...x })) };
+  }
+
+  server.tool(
+    'list_instruments',
+    'The instrument catalog members pick from (grouped by category: Forex, Metals, Synthetics), with the broker shown for instruments not every broker has. usingStarterList:true means the admin has not saved a catalog yet.',
+    {},
+    R('products.read', 'list_instruments', async () => {
+      const c = await readCatalog();
+      return { count: c.items.length, usingStarterList: !c.saved, items: c.items };
+    })
+  );
+
+  server.tool(
+    'set_instrument',
+    'Add one instrument to the catalog, or change one that exists (matched by id). Pass only what changes. category is Forex, Metals or Synthetics (needed for a new instrument). broker: where customers find it, e.g. Deriv, shown on the site for synthetics. aliases: other names it has on the master bot or on brokers (e.g. GOLD for XAUUSD), so signals match. active:false hides it from new picks; members who already have it keep it. Preview first.',
+    {
+      id: z.string().min(2).max(40), name: z.string().max(80).optional(), category: z.enum(['Forex', 'Metals', 'Synthetics']).optional(),
+      broker: z.string().max(60).optional(), aliases: z.array(z.string().max(40)).max(12).optional(), active: z.boolean().optional(), confirm: z.boolean().optional(),
+    },
+    W('products.write', 'set_instrument', async ({ id, name, category, broker, aliases, active, confirm }) => {
+      const iid = id.trim();
+      if (!/^[A-Za-z0-9 ._-]{2,40}$/.test(iid)) throw new Error('The id may only contain letters, digits, spaces, dots, dashes and underscores.');
+      const c = await readCatalog();
+      const at = c.items.findIndex((x) => ikey(x.id) === ikey(iid));
+      const before = at >= 0 ? c.items[at] : null;
+      if (!before && !category) throw new Error('A new instrument needs a category: ' + CATS.join(', ') + '.');
+      const item = {
+        id: before ? before.id : iid,
+        name: (name !== undefined ? name.trim() : before ? before.name : iid) || iid,
+        category: category || before.category,
+        broker: broker !== undefined ? broker.trim() : before ? before.broker || '' : '',
+        aliases: aliases !== undefined ? [...new Set(aliases.map((a) => a.trim()).filter(Boolean))] : before ? before.aliases : [],
+        active: active !== undefined ? active : before ? before.active !== false : true,
+      };
+      const mine = new Set([ikey(item.id), ...item.aliases.map(ikey)]);
+      for (const o of c.items) {
+        if (o === before) continue;
+        if ([ikey(o.id), ...(o.aliases || []).map(ikey)].some((k) => mine.has(k))) throw new Error('The id or an alias clashes with "' + o.id + '". Each name must belong to one instrument.');
+      }
+      const items = at >= 0 ? c.items.map((x, i) => (i === at ? item : x)) : [...c.items, item];
+      const info = { action: before ? 'update' : 'add', before, after: item, catalogSize: items.length };
+      if (item.category === 'Synthetics' && !item.broker) info.warning = 'Synthetics are not on every broker: add a broker (e.g. Deriv) so customers know where to find it.';
+      if (!c.saved) info.starterListNote = 'No catalog was saved yet, so the starter list (EURUSD, GBPUSD, AUDUSD, XAUUSD) is saved together with this change.';
+      if (!confirm) return preview(info);
+      await catRef().set({ items, updatedAt: Date.now() });
+      return { ...info, applied: true };
+    })
+  );
+
+  // ----- helpers for the swap tools -----
+  async function loadLicence(id) {
+    const snap = await col('licenses').doc(id).get();
+    if (!snap.exists) throw new Error('Licence not found');
+    const L = snap.data();
+    if (L.platform === 'TradingView') throw new Error('This licence is for TradingView, not MT5.');
+    const accounts = (Array.isArray(L.accounts) ? L.accounts : []).map(String).filter(Boolean);
+    if (L.mt5AccountNumber && !accounts.includes(String(L.mt5AccountNumber))) accounts.unshift(String(L.mt5AccountNumber));
+    const ai = {};
+    if (L.accountInstruments && typeof L.accountInstruments === 'object') for (const k of Object.keys(L.accountInstruments)) ai[k] = Array.isArray(L.accountInstruments[k]) ? L.accountInstruments[k].map(String) : [];
+    return { ref: snap.ref, L, accounts, ai };
+  }
+  function monthly(L, override) {
+    const last = Number(L.lastChangeAt) || 0;
+    const next = last + MONTH;
+    const allowed = !last || Date.now() >= next;
+    if (!allowed && !override) throw new Error('This licence already had a change on ' + iso(last) + '. The next one is allowed from ' + iso(next) + '. Use override:true only if the owner agrees to an exception.');
+    return { lastChange: last ? iso(last) : null, nextAllowed: last ? iso(next) : null, allowedNow: allowed, overridden: !allowed && !!override };
+  }
+  async function takenByOther(account, licId, uid) {
+    const a = await col('licenses').where('accounts', 'array-contains', account).get();
+    const b = await col('licenses').where('mt5AccountNumber', '==', account).get();
+    const today = new Date().toISOString().slice(0, 10);
+    return [...a.docs, ...b.docs].filter((d) => d.id !== licId && d.data().uid !== uid && d.data().status === 'Active' && (!d.data().expiryDate || d.data().expiryDate >= today)).map((d) => d.id);
+  }
+
+  server.tool(
+    'swap_licence_account',
+    'Swap one saved MT5 account number on a licence for another (the customer asked support; one swap per licence every 30 days). license = licence id from list_licenses; from = the saved account; to = the new account (digits, 4 to 12). The instruments chosen on the old account move to the new one. override:true skips the 30-day rule: only when the owner agrees to an exception. Preview first.',
+    { license: z.string().min(3), from: z.string().min(1), to: z.string().min(1), reason: z.string().max(200).optional(), override: z.boolean().optional(), confirm: z.boolean().optional() },
+    W('licenses.write', 'swap_licence_account', async ({ license, from, to, reason = '', override, confirm }) => {
+      const { ref, L, accounts, ai } = await loadLicence(license);
+      const f = from.trim();
+      const t = to.trim();
+      if (!/^[0-9]{4,12}$/.test(t)) throw new Error('An MT5 account number is digits only (4 to 12 digits).');
+      if (!accounts.includes(f)) throw new Error('That account is not on this licence. Saved: ' + (accounts.join(', ') || 'none'));
+      if (accounts.includes(t)) throw new Error('The new account is already on this licence.');
+      const taken = await takenByOther(t, license, L.uid);
+      if (taken.length) throw new Error('The new account is already on another member\'s active licence (' + taken.join(', ') + ').');
+      const rule = monthly(L, override);
+      const nAcc = accounts.map((a) => (a === f ? t : a));
+      const nAi = { ...ai };
+      nAi[t] = nAi[f] || [];
+      delete nAi[f];
+      const info = { license, product: L.product, tier: L.tier, status: L.status, before: accounts, after: nAcc, instrumentsMovedWithIt: nAi[t], rule };
+      if (!confirm) return preview(info);
+      const now = Date.now();
+      await ref.update({
+        accounts: nAcc, accountInstruments: nAi, mt5AccountNumber: String(L.mt5AccountNumber || '') === f ? t : (L.mt5AccountNumber ? String(L.mt5AccountNumber) : nAcc[0]),
+        lastChangeAt: now, changeLog: FieldValue.arrayUnion({ at: now, by: actorId, kind: 'account', from: f, to: t, reason, override: !!override }),
+      });
+      return { ...info, applied: true };
+    })
+  );
+
+  server.tool(
+    'swap_licence_instrument',
+    'Change the instruments saved on ONE account of a licence. remove = an instrument currently on the account, add = a catalog instrument (see list_instruments); pass either or both. A swap (remove) counts as the licence\'s one change per 30 days; adding into a free slot does not. The per-account limit of the tier still applies. override:true skips the 30-day rule: only when the owner agrees to an exception. Preview first.',
+    { license: z.string().min(3), account: z.string().min(1), remove: z.string().optional(), add: z.string().optional(), reason: z.string().max(200).optional(), override: z.boolean().optional(), confirm: z.boolean().optional() },
+    W('licenses.write', 'swap_licence_instrument', async ({ license, account, remove, add, reason = '', override, confirm }) => {
+      if (!remove && !add) throw new Error('Pass remove, add, or both.');
+      const { ref, L, accounts, ai } = await loadLicence(license);
+      const acc = account.trim();
+      if (!accounts.includes(acc)) throw new Error('That account is not on this licence. Saved: ' + (accounts.join(', ') || 'none'));
+      let list = (ai[acc] || []).slice();
+      if (remove) {
+        if (!list.some((x) => ikey(x) === ikey(remove))) throw new Error('"' + remove + '" is not on that account. Saved: ' + (list.join(', ') || 'none'));
+        list = list.filter((x) => ikey(x) !== ikey(remove));
+      }
+      if (add) {
+        const cat = (await readCatalog()).items.find((x) => ikey(x.id) === ikey(add));
+        if (!cat || cat.active === false) throw new Error('"' + add + '" is not an active catalog instrument.');
+        if (list.some((x) => ikey(x) === ikey(cat.id))) throw new Error(cat.id + ' is already on that account.');
+        list.push(cat.id);
+      }
+      const limit = Number(L.instruments) || 0;
+      if (limit > 0 && list.length > limit) throw new Error('This tier allows ' + limit + ' instruments per account.');
+      const rule = remove ? monthly(L, override) : { usesMonthlyChange: false };
+      const info = { license, product: L.product, tier: L.tier, account: acc, before: ai[acc] || [], after: list, perAccountLimit: limit || 'none', rule };
+      if (!confirm) return preview(info);
+      const now = Date.now();
+      await ref.update({
+        accountInstruments: { ...ai, [acc]: list }, ...(remove ? { lastChangeAt: now } : {}),
+        changeLog: FieldValue.arrayUnion({ at: now, by: actorId, kind: 'instrument', account: acc, removed: remove || '', added: add || '', reason, override: !!override }),
+      });
+      return { ...info, applied: true };
+    })
+  );
 }
