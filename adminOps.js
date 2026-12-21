@@ -186,8 +186,9 @@ export function registerAdminOps({ server, z, actorId, db, guard, all, allDocs }
       if (!tiers.length) throw new Error('This product has no tiers saved.');
       const t = tiers.find((x) => x.key === tier || x.name === tier);
       if (!t) throw new Error('Unknown tier. Options: ' + tiers.map((x) => x.key).join(', '));
-      const upd = { tier: t.name, tierKey: t.key, maxSlots: t.mt5Accounts, instruments: t.instruments, vps: !!t.vps };
-      const info = { id, product: l.product || '', from: { tier: l.tier || '', maxSlots: l.maxSlots, instruments: l.instruments, vps: !!l.vps }, to: upd };
+      const flagMap = t.flags && typeof t.flags === 'object' && !Array.isArray(t.flags) ? t.flags : {};
+      const upd = { tier: t.name, tierKey: t.key, maxSlots: t.mt5Accounts, instruments: t.instruments, vps: !!t.vps, maxRisk: Number(t.maxRisk) || 0, flags: flagMap };
+      const info = { id, product: l.product || '', from: { tier: l.tier || '', maxSlots: l.maxSlots, instruments: l.instruments, vps: !!l.vps, maxRisk: Number(l.maxRisk) || 0 }, to: upd };
       if (!confirm) return preview(info);
       await ref.update(upd);
       return { ...info, applied: true };
