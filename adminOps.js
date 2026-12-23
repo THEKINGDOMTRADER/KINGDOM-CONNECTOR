@@ -724,7 +724,7 @@ export function registerAdminOps({ server, z, actorId, db, guard, all, allDocs }
   // Members can only ADD accounts and instruments themselves. A swap (changing something already saved) is done here,
   // at most once every 30 days per licence unless the owner agrees to an exception (override:true).
   // =====================================================================
-  const CATS = ['Forex', 'Metals', 'Synthetics'];
+  const CATS = ['Forex', 'Metals', 'Indices', 'Synthetics'];
   const STARTER_INSTRUMENTS = [
     { id: 'EURUSD', name: 'Euro / US Dollar', category: 'Forex', broker: '', aliases: [], active: true },
     { id: 'GBPUSD', name: 'British Pound / US Dollar', category: 'Forex', broker: '', aliases: [], active: true },
@@ -743,7 +743,7 @@ export function registerAdminOps({ server, z, actorId, db, guard, all, allDocs }
 
   server.tool(
     'list_instruments',
-    'The instrument catalog members pick from (grouped by category: Forex, Metals, Synthetics), with the broker shown for instruments not every broker has. usingStarterList:true means the admin has not saved a catalog yet.',
+    'The instrument catalog members pick from (grouped by category: Forex, Metals, Indices, Synthetics), with the broker shown for instruments not every broker has. usingStarterList:true means the admin has not saved a catalog yet.',
     {},
     R('products.read', 'list_instruments', async () => {
       const c = await readCatalog();
@@ -753,9 +753,9 @@ export function registerAdminOps({ server, z, actorId, db, guard, all, allDocs }
 
   server.tool(
     'set_instrument',
-    'Add one instrument to the catalog, or change one that exists (matched by id). Pass only what changes. category is Forex, Metals or Synthetics (needed for a new instrument). broker: where customers find it, e.g. Deriv, shown on the site for synthetics. aliases: other names it has on the master bot or on brokers (e.g. GOLD for XAUUSD), so signals match. active:false hides it from new picks; members who already have it keep it. Preview first.',
+    'Add one instrument to the catalog, or change one that exists (matched by id). Pass only what changes. category is Forex, Metals, Indices or Synthetics (needed for a new instrument). broker: where customers find it, e.g. Deriv, shown on the site for synthetics. aliases: other names it has on the master bot or on brokers (e.g. GOLD for XAUUSD), so signals match. active:false hides it from new picks; members who already have it keep it. Preview first.',
     {
-      id: z.string().min(2).max(40), name: z.string().max(80).optional(), category: z.enum(['Forex', 'Metals', 'Synthetics']).optional(),
+      id: z.string().min(2).max(40), name: z.string().max(80).optional(), category: z.enum(['Forex', 'Metals', 'Indices', 'Synthetics']).optional(),
       broker: z.string().max(60).optional(), aliases: z.array(z.string().max(40)).max(12).optional(), active: z.boolean().optional(), confirm: z.boolean().optional(),
     },
     W('products.write', 'set_instrument', async ({ id, name, category, broker, aliases, active, confirm }) => {
