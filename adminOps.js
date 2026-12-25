@@ -7,6 +7,7 @@
 //   * anything that pays out real money needs an explicit statement from the owner
 //     (ownerVerifiedGateway / paidViaGateway / acceptShortfall)
 import { FieldValue } from 'firebase-admin/firestore';
+import { getAuth } from 'firebase-admin/auth';
 
 const H = 3600000;
 const D = 86400000;
@@ -872,6 +873,275 @@ export function registerAdminOps({ server, z, actorId, db, guard, all, allDocs }
       await ref.update({
         accountInstruments: { ...ai, [acc]: list }, ...(remove ? { lastChangeAt: now } : {}),
         changeLog: FieldValue.arrayUnion({ at: now, by: actorId, kind: 'instrument', account: acc, removed: remove || '', added: add || '', reason, override: !!override }),
+      });
+      return { ...info, applied: true };
+    })
+  );
+
+  // =====================================================================
+  // Remaining admin page actions: products, leads, members, money,
+  // licence rules, number change requests, licence accounts.
+  // =====================================================================
+  const slug = (s) => String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+
+  async function readProduct(product) {
+    const [p, f] = await Promise.all([col('products').doc(product).get(), col('productFiles').doc(product).get()]);
+    return { exists: p.exists, data: p.exists ? p.data() : {}, links: (f.exists && f.data().tierLinks) || {} };
+  }
+
+  server.tool(
+    'get_product',
+    'Every field of one product (id from list_products): description, platforms, tiers with all limits, and the private download link of each tier.',
+    { product: z.string().min(1) },
+    R('products.read', 'get_product', async ({ product }) => {
+      const p = await readProduct(product);
+      if (!p.exists) throw new Error('Product not found');
+      const { updatedAt, ...data } = p.data;
+      return { product, ...data, tierLinks: p.links };
+    })
+  );
+
+  server.tool(
+    'save_product',
+    'Create a product or edit one, like Save product on the Products tab. Pass only what changes. tiers: each entry is matched by key (or by name) and only its passed fields change; a new entry adds a tier and needs name, rentPrice, mt5Accounts and link. removeTiers: tier keys to delete. rent14 / rentYear 0 = automatic price. Preview first.',
+    {
+      product: z.string().min(1).max(100),
+      category: z.enum(['PC', 'Mobile', 'Combo']).optional(),
+      imageUrl: z.string().max(1000).optional(),
+      active: z.boolean().optional(),
+      platforms: z.array(z.enum(['MT5', 'TradingView'])).min(1).optional(),
+      description: z.string().max(1000).optional(),
+      strengths: z.string().max(1000).optional(),
+      advantages: z.string().max(1000).optional(),
+      winRate: z.number().min(0).max(100).nullable().optional(),
+      tiers: z.array(z.object({
+        key: z.string().max(60).optional(), name: z.string().max(60).optional(),
+        rentPrice: z.number().positive().optional(), rent14: z.number().min(0).optional(), rentYear: z.number().min(0).optional(),
+        mt5Accounts: z.number().int().positive().optional(), instruments: z.number().int().min(0).optional(),
+        vps: z.boolean().optional(), maxRisk: z.number().min(0).max(100).optional(),
+        flags: z.array(z.string().regex(/^[a-z0-9_]{1,24}$/i)).optional(),
+        imageUrl: z.string().max(1000).optional(), link: z.string().max(1000).optional(),
+      })).optional(),
+      removeTiers: z.array(z.string()).optional(),
+      confirm: z.boolean().optional(),
+    },
+    W('products.write', 'save_product', async (a) => {
+      const name = a.product.trim();
+      if (!name || name.includes('/')) throw new Error('The product name cannot be empty or contain "/".');
+      const cur = await readProduct(name);
+      const offers = await col('offers').where('product', '==', name).get();
+      if (!offers.empty) throw new Error('This product has a live offer. Remove the offer first.');
+      const links = { ...cur.links };
+      let tiers = (cur.data.tiers || []).map((t) => ({ ...t }));
+      for (const k of a.removeTiers || []) {
+        if (!tiers.some((t) => t.key === k)) throw new Error('No tier with key ' + k);
+        tiers = tiers.filter((t) => t.key !== k);
+        delete links[k];
+      }
+      for (const n of a.tiers || []) {
+        const { key, link, flags, ...rest } = n;
+        let t = tiers.find((x) => (key ? x.key === key : n.name && x.key === slug(n.name)));
+        if (!t) {
+          if (key) throw new Error('No tier with key ' + key);
+          if (!n.name || !n.rentPrice || !n.mt5Accounts || !link) throw new Error('A new tier needs name, rentPrice, mt5Accounts and link.');
+          t = { key: slug(n.name), name: n.name, rent14: 0, rentYear: 0, instruments: 0, vps: false, maxRisk: 0, flags: {}, imageUrl: '' };
+          tiers.push(t);
+        }
+        Object.assign(t, rest);
+        if (flags) t.flags = Object.fromEntries(flags.map((f) => [f, true]));
+        if (link) links[t.key] = cleanDriveLink(link);
+      }
+      const pick1 = (k, d) => (a[k] !== undefined ? a[k] : cur.data[k] !== undefined ? cur.data[k] : d);
+      const platforms = pick1('platforms', ['MT5']);
+      const doc = {
+        pair: cur.data.pair || '', category: pick1('category', 'PC'), imageUrl: pick1('imageUrl', ''), platforms,
+        active: pick1('active', true), description: pick1('description', ''), strengths: pick1('strengths', ''),
+        winRate: pick1('winRate', null), advantages: pick1('advantages', ''), tiers,
+      };
+      if (!doc.description) throw new Error('A product needs a description.');
+      if (!tiers.length) throw new Error('A product needs at least one tier.');
+      for (const t of tiers) if (!links[t.key]) throw new Error('Tier ' + t.name + ' has no download link.');
+      if (new Set(tiers.map((t) => t.key)).size !== tiers.length) throw new Error('Two tiers have the same name.');
+      doc.rentPrice = Math.min(...tiers.map((t) => t.rentPrice));
+      doc.downloadAvail = Object.fromEntries(platforms.map((p) => [p, true]));
+      const info = { product: name, action: cur.exists ? 'edit' : 'create', before: cur.exists ? { tiers: cur.data.tiers || [], tierLinks: cur.links } : null, after: { ...doc, tierLinks: links } };
+      if (!a.confirm) return preview(info);
+      const first = links[tiers[0].key];
+      const b = db().batch();
+      const data = { ...doc, updatedAt: FieldValue.serverTimestamp() };
+      if (cur.exists) b.update(col('products').doc(name), data);
+      else b.set(col('products').doc(name), data);
+      b.set(col('productFiles').doc(name), { tierLinks: links, driveLink: first, downloadLinks: Object.fromEntries(platforms.map((p) => [p, first])), updatedAt: FieldValue.serverTimestamp() });
+      await b.commit();
+      return { product: name, action: info.action, applied: true };
+    })
+  );
+
+  const STAGES = ['New', 'Contacted', 'Quoted', 'Won', 'Lost'];
+  server.tool(
+    'list_leads',
+    'Leads tab: custom-build requests and enquiries with stage, follow-up date and notes.',
+    { stage: z.enum(STAGES).optional(), search: z.string().optional() },
+    R('orders.read', 'list_leads', async ({ stage, search }) => {
+      const q = (search || '').toLowerCase();
+      const rows = (await allDocs('requests'))
+        .filter((r) => r.leadStatus || /custom|inquir|enquir|build|contact/i.test([r.type, r.service, r.title].join(' ')))
+        .filter((r) => !stage || (r.leadStatus || 'New') === stage)
+        .filter((r) => !q || [r.name, r.contact, r.title, r.strategy].join(' ').toLowerCase().includes(q))
+        .sort((x, y) => ms(y.createdAt) - ms(x.createdAt)).slice(0, 100)
+        .map((r) => ({ id: r.id, name: r.name, contact: r.contact, about: r.title || r.service, details: r.strategy || '', platform: r.platform, created: ms(r.createdAt) ? new Date(ms(r.createdAt)).toISOString().slice(0, 10) : null, stage: r.leadStatus || 'New', followUp: r.followUp || '', note: r.leadNote || '' }));
+      return { count: rows.length, leads: rows };
+    })
+  );
+
+  server.tool(
+    'update_lead',
+    'Save a lead like the Leads tab: stage, followUp (YYYY-MM-DD, empty to clear) and note. Preview first.',
+    { id: z.string().min(1), stage: z.enum(STAGES).optional(), followUp: z.string().regex(/^(\d{4}-\d{2}-\d{2})?$/).optional(), note: z.string().max(2000).optional(), confirm: z.boolean().optional() },
+    W('orders.write', 'update_lead', async ({ id, stage, followUp, note, confirm }) => {
+      const ref = col('requests').doc(id);
+      const s = await ref.get();
+      if (!s.exists) throw new Error('Lead not found');
+      const change = { ...(stage ? { leadStatus: stage } : {}), ...(followUp !== undefined ? { followUp } : {}), ...(note !== undefined ? { leadNote: note } : {}) };
+      if (!Object.keys(change).length) throw new Error('Nothing to change.');
+      if (!confirm) return preview({ id, name: s.data().name, change });
+      await ref.update(change);
+      return { id, change, applied: true };
+    })
+  );
+
+  server.tool(
+    'list_members',
+    'Registered members (name, email, phone), with each one\'s licence counts. search matches name, email or phone.',
+    { search: z.string().optional(), limit: z.number().int().min(1).max(500).optional() },
+    R('licenses.read', 'list_members', async ({ search, limit = 100 }) => {
+      const [users, lics] = await Promise.all([allDocs('users'), allDocs('licenses')]);
+      const q = (search || '').toLowerCase();
+      const today = new Date().toISOString().slice(0, 10);
+      const rows = users.map((u) => {
+        const mine = lics.filter((l) => l.uid === u.id);
+        const active = mine.filter((l) => l.status === 'Active' && (!l.expiryDate || l.expiryDate >= today)).length;
+        return { uid: u.id, name: u.name || u.displayName || '', email: u.email || '', phone: u.phone || u.momo || '', activeLicences: active, expiredOrOtherLicences: mine.length - active };
+      }).filter((r) => !q || [r.name, r.email, r.phone].join(' ').toLowerCase().includes(q));
+      return { total: rows.length, members: rows.slice(0, limit) };
+    })
+  );
+
+  server.tool(
+    'money_summary',
+    'Money tab: real money in, out, held for members, bot rentals, plan money in and paid out, pending withdrawals, and the check figure (should be 0).',
+    {},
+    R('wallet.read', 'money_summary', async () => {
+      const real = (await allDocs('ledger')).filter((e) => String(e.mode || '').toLowerCase() === 'real');
+      const of = (t, st = ['completed']) => real.filter((e) => e.type === t && st.includes(e.status));
+      const sum = (l) => r2(l.reduce((x, e) => x + (Number(e.amount) || 0), 0));
+      const moneyIn = sum(of('deposit'));
+      const moneyOut = r2(-sum(of('withdrawal')));
+      const rentals = r2(-sum(of('purchase')));
+      const planIn = r2(-sum(of('plan_join')));
+      const planPaidOut = sum(of('plan_payout'));
+      const held = r2(sum(real.filter((e) => e.status === 'completed')) + sum(real.filter((e) => ['pending', 'processing'].includes(e.status) && e.amount < 0)));
+      return { moneyIn, moneyOut, heldForMembers: held, botRentals: rentals, planIn, planPaidOut, pendingWithdrawals: r2(-sum(of('withdrawal', ['pending', 'processing']))), check: r2(moneyIn - moneyOut - (held + rentals + (planIn - planPaidOut))) };
+    })
+  );
+
+  const VER = z.string().regex(/^([0-9]{1,3}(\.[0-9]{1,3})?)?$/);
+  const policyRef = () => col('settings').doc('licensePolicy');
+  server.tool(
+    'get_licence_rules',
+    'Licence rules tab: the switches and bot versions, the master bot\'s watch list, and licences flagged for sharing.',
+    {},
+    R('settings.read', 'get_licence_rules', async () => {
+      const [p, w, u] = await Promise.all([policyRef().get(), col('settings').doc('masterWatchlist').get(), allDocs('licenseUse')]);
+      return { rules: p.exists ? p.data() : {}, masterWatchlist: w.exists ? w.data() : null, sharingFlags: u.filter((x) => x.flag).map((x) => ({ license: x.id, addresses: x.ipCount })) };
+    })
+  );
+
+  server.tool(
+    'set_licence_rules',
+    'Change the licence switches or bot versions. These affect EVERY licence, so ask the owner before confirming. Pass only what changes.',
+    { applyTierToRunning: z.boolean().optional(), requireProfile: z.boolean().optional(), requireLicenceKey: z.boolean().optional(), latestVersion: VER.optional(), minVersion: VER.optional(), confirm: z.boolean().optional() },
+    W('settings.write', 'set_licence_rules', async ({ confirm, ...change }) => {
+      if (!Object.keys(change).length) throw new Error('Nothing to change.');
+      const s = await policyRef().get();
+      const before = s.exists ? s.data() : {};
+      if (!confirm) return preview({ before, change });
+      await policyRef().set({ ...change, updatedAt: Date.now() }, { merge: true });
+      return { change, applied: true };
+    })
+  );
+
+  server.tool(
+    'list_number_requests',
+    'Mobile money number change requests from members (waiting ones first).',
+    {},
+    R('wallet.read', 'list_number_requests', async () => {
+      const rank = (x) => (['pending', 'working'].includes(x.status) ? 0 : 1);
+      const rows = (await allDocs('numberRequests')).sort((a, b) => rank(a) - rank(b) || (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0));
+      return { waiting: rows.filter((x) => !rank(x)).length, requests: rows.slice(0, 50) };
+    })
+  );
+
+  // Uses the same payment-server route as the admin page's Approve / Reject buttons,
+  // signed in as the owner through a short-lived token.
+  server.tool(
+    'decide_number_request',
+    'Approve or reject a number change request. Approving lets money go to the new number after 24 hours, so confirm only when the owner says it is really that member.',
+    { id: z.string().min(1), decision: z.enum(['approve', 'reject']), note: z.string().max(200).optional(), confirm: z.boolean().optional() },
+    W('wallet.write', 'decide_number_request', async ({ id, decision, note = '', confirm }) => {
+      const s = await col('numberRequests').doc(id).get();
+      if (!s.exists) throw new Error('Request not found');
+      const x = s.data();
+      if (x.status !== 'pending') throw new Error('This request is already ' + x.status + '.');
+      const info = { id, member: x.name || x.email, from: x.oldPhone, to: x.newPhone, network: x.network, decision };
+      if (!confirm) return preview(info);
+      db();
+      const auth = getAuth();
+      const owner = await auth.getUserByEmail('thekingdomtrader7@gmail.com');
+      const custom = await auth.createCustomToken(owner.uid);
+      // Public web API key, the same one the admin page ships with.
+      const signIn = await fetch('https://identitytoolkit.googleapis.com/v1/accounts:signInWithCustomToken?key=AIzaSyBTMWE--vpIlQPS081VEv1RoaGCDbvIZhM', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: custom, returnSecureToken: true }),
+      });
+      const t = await signIn.json();
+      if (!signIn.ok || !t.idToken) throw new Error('Could not sign in for the payment server: ' + (t.error?.message || signIn.status));
+      const r = await fetch('https://kingdom-trader-pay.thekingdomtrader7.workers.dev/admin/number-request', {
+        method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + t.idToken }, body: JSON.stringify({ requestId: id, decision, note }),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || 'The payment server refused (' + r.status + ').');
+      return { ...info, applied: true };
+    })
+  );
+
+  server.tool(
+    'change_licence_account',
+    'Add an MT5 account to a licence (into a free slot) or remove one with its instruments. Removing counts as the licence\'s one change per 30 days. To replace a number use swap_licence_account.',
+    { license: z.string().min(3), action: z.enum(['add', 'remove']), account: z.string().regex(/^\d{4,12}$/), reason: z.string().max(200).optional(), override: z.boolean().optional(), confirm: z.boolean().optional() },
+    W('licenses.write', 'change_licence_account', async ({ license, action, account, reason = '', override, confirm }) => {
+      const { ref, L, accounts, ai } = await loadLicence(license);
+      const has = accounts.includes(account);
+      let next;
+      let rule = { usesMonthlyChange: false };
+      if (action === 'add') {
+        if (has) throw new Error('That account is already on this licence.');
+        if (accounts.length >= (Number(L.maxSlots) || 1)) throw new Error('All account slots on this licence are used.');
+        const other = await takenByOther(account, license, L.uid);
+        if (other.length) throw new Error('That account is on another member\'s active licence: ' + other.join(', '));
+        next = [...accounts, account];
+      } else {
+        if (!has) throw new Error('That account is not on this licence.');
+        rule = monthly(L, override);
+        next = accounts.filter((x) => x !== account);
+        delete ai[account];
+      }
+      const info = { license, product: L.product, before: accounts, after: next, rule };
+      if (!confirm) return preview(info);
+      const now = Date.now();
+      const main = next.includes(String(L.mt5AccountNumber || '')) ? String(L.mt5AccountNumber) : next[0] || '';
+      await ref.update({
+        accounts: next, accountInstruments: ai, mt5AccountNumber: main, ...(action === 'remove' ? { lastChangeAt: now } : {}),
+        changeLog: FieldValue.arrayUnion({ at: now, by: actorId, kind: 'account', from: action === 'remove' ? account : '', to: action === 'add' ? account : '', reason, override: !!override }),
       });
       return { ...info, applied: true };
     })
